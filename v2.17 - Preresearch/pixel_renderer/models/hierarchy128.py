@@ -1,5 +1,7 @@
 """v2.0 hierarchical 1024 -> 32 -> 64 -> 128px renderer."""
 
+# The 128 px head sees the smaller renders alongside reference features.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -10,6 +12,7 @@ from torch.nn import functional as F
 
 from .detail_encoder import ResidualBlock
 from .palette_residual import PaletteResidualRenderer64
+from .spatial import colour_edges
 
 
 class HierarchyHead128(nn.Module):
@@ -68,23 +71,11 @@ class HierarchyHead128(nn.Module):
         nn.init.zeros_(self.palette_pull_output.weight)
         nn.init.constant_(self.palette_pull_output.bias, -3.0)
         nn.init.zeros_(self.route_output.weight)
+        # Set the initial route preferences before loading the trained weights.
         with torch.no_grad():
             self.route_output.bias.copy_(torch.tensor([2.0, -2.0]))
         nn.init.zeros_(self.difficulty_output.weight)
         nn.init.zeros_(self.difficulty_output.bias)
-
-    @staticmethod
-    def _edge(rgb: torch.Tensor) -> torch.Tensor:
-        value = rgb.float() / 255.0
-        horizontal = F.pad(
-            (value[:, :, :, 1:] - value[:, :, :, :-1]).abs().mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (value[:, :, 1:, :] - value[:, :, :-1, :]).abs().mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
 
     def forward(
         self,
@@ -96,6 +87,7 @@ class HierarchyHead128(nn.Module):
         nearest_alpha: torch.Tensor,
         area_alpha: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        # Match the lower renderer's features to the 128 px grid.
         hidden = F.interpolate(
             self.hidden_projection(hidden64),
             size=(128, 128),
@@ -111,9 +103,9 @@ class HierarchyHead128(nn.Module):
                 up32_rgb / 127.5 - 1.0,
                 (nearest_rgb - up64_rgb) / 32.0,
                 (area_rgb - nearest_rgb) / 32.0,
-                self._edge(nearest_rgb)[:, None],
-                self._edge(area_rgb)[:, None],
-                self._edge(up64_rgb)[:, None],
+                colour_edges(nearest_rgb)[:, None],
+                colour_edges(area_rgb)[:, None],
+                colour_edges(up64_rgb)[:, None],
                 nearest_alpha[:, None],
                 area_alpha[:, None],
             ),
@@ -122,16 +114,20 @@ class HierarchyHead128(nn.Module):
         decoded = self.decoder(self.input_projection(features))
         mixture_probability = self.candidate_logits(decoded).softmax(dim=1)
         candidates = torch.stack((nearest_rgb, area_rgb, up64_rgb), dim=1)
+        # Blend the candidates before adding the learned correction.
         mixture = (mixture_probability[:, :, None] * candidates).sum(dim=1)
+        # Bound the residual so it stays close to the mixture.
         delta = self.delta_output(decoded).tanh() * self.maximum_delta
         raw = (mixture + delta).clamp(0.0, 255.0)
         palette_pull_probability = self.palette_pull_output(decoded).sigmoid()
         palette_shift = (up64_rgb - raw).clamp(
             -self.maximum_palette_pull, self.maximum_palette_pull
         )
+        # Pull the corrected colour towards the palette by the predicted amount.
         candidate = (
             raw + palette_pull_probability * palette_shift
         ).clamp(0.0, 255.0)
+        # Let the selector compare the proposal with the existing render.
         selector_features = self.selector(
             torch.cat(
                 (
@@ -143,6 +139,7 @@ class HierarchyHead128(nn.Module):
                 dim=1,
             )
         )
+        # Score whole patches to keep adjacent choices together.
         patch = F.avg_pool2d(
             selector_features, self.patch_size, self.patch_size
         )
@@ -217,22 +214,11 @@ class HierarchicalRenderer128(nn.Module):
         for parameter in self.lower_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> HierarchicalRenderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.lower_renderer.eval()
-        return self
-
-    def load_lower_state(self, state: Mapping[str, torch.Tensor]) -> None:
-        self.lower_renderer.load_state_dict(state, strict=True)
-        self.freeze_lower()
-
     @staticmethod
     def _guides128(
         reference: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Nearest sampling keeps individual colours while area sampling averages them.
         nearest = F.interpolate(
             reference, size=(128, 128), mode="nearest-exact"
         )
@@ -249,6 +235,7 @@ class HierarchicalRenderer128(nn.Module):
 
     @staticmethod
     def _decode_rgb(rgb: torch.Tensor, alpha_coverage: torch.Tensor) -> torch.Tensor:
+        # Convert coverage into the binary mask expected by the codec.
         alpha = (alpha_coverage >= 0.5).long()
         rgb = rgb.round().clamp(0, 255).long() * alpha[:, None]
         return torch.cat((rgb, alpha[:, None]), dim=1)
@@ -260,10 +247,12 @@ class HierarchicalRenderer128(nn.Module):
         route_confidence_threshold: float | None = None,
     ) -> dict[str, torch.Tensor]:
         with torch.no_grad():
+            # Reuse both smaller renders from the same pass.
             lower = self.lower_renderer(reference)
             selected64 = self.lower_renderer.decode64(lower)
             selected32 = lower["selected32"]
         nearest, area, nearest_alpha, area_alpha = self._guides128(reference)
+        # Align both smaller sprites with the output grid.
         up64 = F.interpolate(
             selected64[:, :3].float(), size=(128, 128), mode="nearest"
         )
@@ -286,7 +275,9 @@ class HierarchicalRenderer128(nn.Module):
             if route_confidence_threshold is None
             else float(route_confidence_threshold)
         )
+        # Compare confidence at patch resolution before expanding the mask.
         selected_patch = edit_probability_patch >= threshold
+        # Each patch votes once for all the pixels it covers.
         selected = F.interpolate(
             selected_patch[:, None].float(),
             size=(128, 128),
@@ -318,25 +309,3 @@ class HierarchicalRenderer128(nn.Module):
         return self._decode_rgb(
             outputs["selected128_rgb"], outputs["alpha_coverage128"]
         )
-
-    def decode_candidate128(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["candidate128_rgb"], outputs["alpha_coverage128"]
-        )
-
-    def decode_nearest128(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["nearest128_rgb"], outputs["alpha_coverage128"]
-        )
-
-    @torch.inference_mode()
-    def predict(self, reference: torch.Tensor, resolution: int = 128) -> torch.Tensor:
-        if resolution in (32, 64):
-            return self.lower_renderer.predict(reference, resolution=resolution)
-        if resolution != 128:
-            raise ValueError("v2.0 supports 32px, 64px, and 128px output")
-        return self.decode128(self(reference))

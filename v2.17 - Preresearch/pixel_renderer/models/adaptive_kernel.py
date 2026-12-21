@@ -1,5 +1,7 @@
 """v1.5 constrained content-adaptive reference resampling."""
 
+# The learned kernel resamples the reference around each output pixel.
+
 from __future__ import annotations
 
 import math
@@ -28,10 +30,12 @@ class AdaptiveKernelHead(nn.Module):
         super().__init__()
         if kernel_support < kernel_stride:
             raise ValueError("kernel_support must be >= kernel_stride")
+        # Split the extra filter support evenly across both sides of the sample.
         if (kernel_support - kernel_stride) % 2:
             raise ValueError(
                 "kernel_support - kernel_stride must be even"
             )
+        # Each routing patch must cover a whole number of output cells.
         if 64 % patch_size:
             raise ValueError("patch_size must divide 64")
         self.kernel_support = int(kernel_support)
@@ -44,6 +48,7 @@ class AdaptiveKernelHead(nn.Module):
         self.hidden_projection = nn.Conv2d(
             hidden_channels, projection_channels, 1
         )
+        # Include the extra guide channels only when nearest sampling is available.
         guide_channels = 10 if self.nearest_candidate else 7
         self.trunk = nn.Sequential(
             nn.Conv2d(
@@ -63,6 +68,7 @@ class AdaptiveKernelHead(nn.Module):
             nn.GroupNorm(1, kernel_channels),
             nn.SiLU(),
         )
+        # Predict one row and one column of weights per output pixel.
         self.kernel_output = nn.Conv2d(
             kernel_channels, self.kernel_support * 2, 1
         )
@@ -75,6 +81,7 @@ class AdaptiveKernelHead(nn.Module):
         nn.init.zeros_(self.kernel_output.bias)
         nn.init.zeros_(self.route_output.weight)
         with torch.no_grad():
+            # Bias the initial router towards the existing render.
             route_bias = torch.full((candidate_count,), -1.0)
             route_bias[0] = 2.0
             self.route_output.bias.copy_(route_bias)
@@ -83,6 +90,7 @@ class AdaptiveKernelHead(nn.Module):
         # Keep this non-persistent analytic prior materialized during meta-device
         # checkpoint construction; it is intentionally absent from state_dict.
         prior = torch.full((self.kernel_support,), -8.0, device="cpu")
+        # Centre the initial sampling window on the source footprint.
         start = self.kernel_padding
         prior[start : start + self.kernel_stride] = 0.0
         self.register_buffer(
@@ -99,6 +107,7 @@ class AdaptiveKernelHead(nn.Module):
         alpha_coverage: torch.Tensor,
         nearest_rgb: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        # Combine the guide with the features that produced the base image.
         inputs = [
             self.hidden_projection(hidden),
             base_rgb.float() / 127.5 - 1.0,
@@ -114,6 +123,7 @@ class AdaptiveKernelHead(nn.Module):
         features = torch.cat(inputs, dim=1)
         trunk = self.trunk(features)
         axis_logits = self.kernel_output(trunk)
+        # Predict separate weights for each axis to keep the filter small.
         horizontal_logits, vertical_logits = axis_logits.chunk(2, dim=1)
         horizontal = (
             horizontal_logits + self.axis_prior_logits
@@ -121,6 +131,7 @@ class AdaptiveKernelHead(nn.Module):
         vertical = (
             vertical_logits + self.axis_prior_logits
         ).float().softmax(dim=1)
+        # Average features within a patch before choosing its source.
         patch_features = F.avg_pool2d(
             trunk, self.patch_size, self.patch_size
         )
@@ -158,6 +169,7 @@ class AdaptiveKernelRenderer64(nn.Module):
         self.base_renderer = CompactRenderer64.from_config(
             base_renderer_config
         )
+        # Read the hidden width from the embedded hierarchy.
         hierarchy = base_renderer_config["hierarchy"]
         hidden_channels = int(
             hierarchy.get("hidden_channels64", 192)
@@ -220,22 +232,6 @@ class AdaptiveKernelRenderer64(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> AdaptiveKernelRenderer64:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        if self.freeze_base_renderer:
-            self.base_renderer.eval()
-        return self
-
-    def load_base_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        if self.freeze_base_renderer:
-            self.freeze_base()
-
     def _sample_reference(
         self,
         reference: torch.Tensor,
@@ -245,27 +241,33 @@ class AdaptiveKernelRenderer64(nn.Module):
         rgb = (
             (reference[:, :3].float() + 1.0) * 127.5
         ).clamp(0.0, 255.0)
+        # Opaque RGB inputs need a full mask for the weighted average.
         alpha = (
             reference[:, 3:4].float().clamp(0.0, 1.0)
             if reference.shape[1] >= 4
             else torch.ones_like(reference[:, :1])
         )
+        # Weight colours by opacity so hidden RGB cannot bleed into the sample.
         premultiplied = torch.cat((rgb * alpha, alpha), dim=1)
         support = self.kernel_head.kernel_support
+        # Lay out one source neighbourhood per output location.
         patches = F.unfold(
             premultiplied,
             kernel_size=support,
             padding=self.kernel_head.kernel_padding,
             stride=self.kernel_head.kernel_stride,
         )
+        # A misplaced stride would shift every sample on the output grid.
         if patches.shape[-1] != 64 * 64:
             raise ValueError(
                 "adaptive kernel geometry must produce 64x64 cells; "
                 f"got {patches.shape[-1]} cells"
             )
+        # Keep the two spatial axes separate until the filter is applied.
         patches = patches.reshape(
             reference.shape[0], 4, support, support, 64, 64
         )
+        # Combine the two sets of weights into a filter for each output pixel.
         kernel = (
             vertical[:, :, None]
             * horizontal[:, None, :]
@@ -273,7 +275,9 @@ class AdaptiveKernelRenderer64(nn.Module):
         sampled = (
             patches * kernel[:, None]
         ).sum(dim=(2, 3))
+        # The filtered alpha tells us how much visible colour contributed.
         sampled_alpha = sampled[:, 3].clamp(0.0, 1.0)
+        # Undo the alpha weighting after filtering.
         sampled_rgb = (
             sampled[:, :3]
             / sampled_alpha[:, None].clamp_min(1e-4)
@@ -289,6 +293,7 @@ class AdaptiveKernelRenderer64(nn.Module):
     def _select_candidates(
         candidates: torch.Tensor, route: torch.Tensor
     ) -> torch.Tensor:
+        # Expand the route index across channels so RGB comes from one source.
         index = route[:, None, None].expand(-1, 1, 3, -1, -1)
         return candidates.gather(1, index).squeeze(1)
 
@@ -310,6 +315,7 @@ class AdaptiveKernelRenderer64(nn.Module):
             outputs["area_rgb"],
             outputs["kernel_rgb"],
         ]
+        # Preserve the trained candidate order when the optional source is present.
         if "nearest_rgb" in outputs:
             candidates.append(outputs["nearest_rgb"])
         return torch.stack(candidates, dim=1)
@@ -350,6 +356,7 @@ class AdaptiveKernelRenderer64(nn.Module):
         route_probabilities_patch = (
             head["kernel_route_logits_patch"].float().softmax(dim=1)
         )
+        # Rank the alternatives separately from the fallback.
         nonbase_probability, nonbase_index = (
             route_probabilities_patch[:, 1:].max(dim=1)
         )
@@ -357,6 +364,7 @@ class AdaptiveKernelRenderer64(nn.Module):
         if route_threshold is None:
             threshold = self.route_threshold
             if self.noncircular_route_threshold is not None:
+                # Use the silhouette route to pick a threshold for each image.
                 route = base["noncircular_route"]
                 threshold = torch.where(
                     route,
@@ -374,6 +382,7 @@ class AdaptiveKernelRenderer64(nn.Module):
         else:
             threshold = route_threshold
         if isinstance(threshold, torch.Tensor):
+            # Broadcast per-image thresholds over the patch grid.
             threshold = threshold.to(
                 device=nonbase_probability.device,
                 dtype=nonbase_probability.dtype,
@@ -383,6 +392,7 @@ class AdaptiveKernelRenderer64(nn.Module):
             nonbase_index + 1,
             torch.zeros_like(nonbase_index),
         )
+        # Give every pixel in the patch the same route.
         route = F.interpolate(
             route_patch[:, None].float(),
             size=(64, 64),
@@ -397,6 +407,7 @@ class AdaptiveKernelRenderer64(nn.Module):
             candidate_outputs["nearest_rgb"] = nearest_rgb
         candidates = self.candidate_tensor(candidate_outputs)
         selected_rgb = self._select_candidates(candidates, route)
+        # Entropy records how spread out the route probabilities are.
         entropy = -(
             head["kernel_horizontal"]
             * head["kernel_horizontal"].clamp_min(1e-8).log()
@@ -434,6 +445,7 @@ class AdaptiveKernelRenderer64(nn.Module):
     def _decode_rgb(
         rgb: torch.Tensor, alpha_coverage: torch.Tensor
     ) -> torch.Tensor:
+        # Convert coverage to binary alpha before clearing hidden colour.
         alpha = (alpha_coverage >= 0.5).long()
         rgb = rgb.round().clamp(0, 255).long() * alpha[:, None]
         return torch.cat((rgb, alpha[:, None]), dim=1)
@@ -443,36 +455,6 @@ class AdaptiveKernelRenderer64(nn.Module):
     ) -> torch.Tensor:
         return self._decode_rgb(
             outputs["selected_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_base(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["v1.3.1_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_kernel(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["kernel_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_area(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["area_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_nearest(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        if "nearest_rgb" not in outputs:
-            raise ValueError("nearest candidate is not enabled")
-        return self._decode_rgb(
-            outputs["nearest_rgb"], outputs["alpha_coverage"]
         )
 
     @torch.inference_mode()

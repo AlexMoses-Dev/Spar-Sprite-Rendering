@@ -1,5 +1,7 @@
 """Compact bit-exact v1.3.1 inference renderer."""
 
+# This renderer keeps the v1.3.1 inference path in a single module.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -9,8 +11,7 @@ from torch import nn
 
 from .boundary_refinement import BoundaryAwareResidualHead
 from .hierarchy import HierarchicalRenderer64
-from .regret_selector import SparseCandidateGate
-from .residual_selector import BoundedResidualHead
+from .residual_heads import BoundedResidualHead, SparseCandidateGate
 
 
 class CompactRenderer64(nn.Module):
@@ -37,10 +38,12 @@ class CompactRenderer64(nn.Module):
         self.renderer64 = HierarchicalRenderer64.from_config(
             hierarchy_config
         )
+        # The residual path takes over from the original pixel head.
         self.renderer64.pixel_head64 = nn.Identity()
         hidden_channels = int(
             hierarchy_config.get("hidden_channels64", 192)
         )
+        # Predict the correction and its gate from the same hierarchy.
         self.hierarchical_residual = BoundedResidualHead(
             hidden_channels,
             residual_hidden_channels,
@@ -57,6 +60,7 @@ class CompactRenderer64(nn.Module):
             refinement_channels=refinement_hidden_channels,
             max_delta=refinement_max_delta,
         )
+        # Keep separate thresholds for the first edit and the boundary pass.
         self.residual_max_delta = float(residual_max_delta)
         self.base_gate_threshold = float(base_gate_threshold)
         self.base_noncircular_gate_threshold = (
@@ -137,6 +141,7 @@ class CompactRenderer64(nn.Module):
         self, reference: torch.Tensor
     ) -> torch.Tensor:
         renderer32 = self.renderer64.renderer32
+        # Reuse the small renderer's silhouette check for both gates.
         if renderer32.noncircular_circle_template.numel() > 0:
             return renderer32._noncircular_route(reference)
         return torch.zeros(
@@ -152,6 +157,7 @@ class CompactRenderer64(nn.Module):
         noncircular: float | None,
         dtype: torch.dtype,
     ) -> float | torch.Tensor:
+        # Fall back to the standard threshold when there is no specialist setting.
         if noncircular is None:
             return default
         return torch.where(
@@ -166,11 +172,13 @@ class CompactRenderer64(nn.Module):
         *,
         condition32: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        # Extract the shared features once for both correction passes.
         features = self.renderer64.features64(
             reference, condition32=condition32
         )
         hidden = features["hidden64"]
         residual = self.hierarchical_residual(hidden)
+        # The gate sees the proposed change before it is applied.
         residual_gate = self.hierarchical_gate(
             hidden,
             residual,
@@ -188,9 +196,11 @@ class CompactRenderer64(nn.Module):
             self.base_noncircular_gate_threshold,
             residual_probability.dtype,
         )
+        # Only the accepted part of the residual reaches the next stage.
         applied = residual * (
             residual_probability >= base_threshold
         )[:, None]
+        # Clip the first pass before looking for boundary corrections.
         base_rgb = (
             features["guide_rgb"].float() + applied
         ).clamp(0.0, 255.0)
@@ -207,12 +217,14 @@ class CompactRenderer64(nn.Module):
             .float()
             .softmax(dim=1)[:, 1]
         )
+        # The edge pass has its own threshold, separate from the residual gate.
         refinement_threshold = self._threshold(
             route,
             self.refinement_gate_threshold,
             self.refinement_noncircular_gate_threshold,
             refinement_probability.dtype,
         )
+        # The second gate decides which of the refined pixels survive.
         edit_mask = (
             refinement_probability >= refinement_threshold
         )
@@ -240,6 +252,7 @@ class CompactRenderer64(nn.Module):
     def _decode(
         rgb: torch.Tensor, alpha_coverage: torch.Tensor
     ) -> torch.Tensor:
+        # Use the same binary silhouette for every colour channel.
         alpha = (alpha_coverage >= 0.5).long()
         rgb = rgb.round().clamp(0, 255).long() * alpha[:, None]
         return torch.cat((rgb, alpha[:, None]), dim=1)

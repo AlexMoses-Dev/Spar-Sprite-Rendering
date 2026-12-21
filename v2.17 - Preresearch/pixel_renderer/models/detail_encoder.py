@@ -1,5 +1,7 @@
 """Trainable anti-aliased reference detail encoder."""
 
+# Blurring before downsampling helps retain stable edge features.
+
 from __future__ import annotations
 
 import itertools
@@ -11,6 +13,7 @@ from torch.nn import functional as F
 
 
 def _group_count(channels: int, maximum: int = 32) -> int:
+    # GroupNorm needs the channel count to divide evenly into groups.
     for groups in range(min(maximum, channels), 0, -1):
         if channels % groups == 0:
             return groups
@@ -24,6 +27,7 @@ class ResidualBlock(nn.Module):
         self.norm1 = nn.GroupNorm(_group_count(out_channels), out_channels)
         self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1)
         self.norm2 = nn.GroupNorm(_group_count(out_channels), out_channels)
+        # Project the skip connection only when the channel width changes.
         self.skip = (
             nn.Identity()
             if in_channels == out_channels
@@ -41,6 +45,7 @@ class BlurPool2d(nn.Module):
 
     def __init__(self, channels: int) -> None:
         super().__init__()
+        # Build the blur from two copies of a one-dimensional filter.
         kernel_1d = torch.tensor([1.0, 2.0, 1.0])
         kernel_2d = kernel_1d[:, None] * kernel_1d[None, :]
         kernel_2d /= kernel_2d.sum()
@@ -48,6 +53,7 @@ class BlurPool2d(nn.Module):
         self.channels = channels
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        # Filter each channel independently as the grid shrinks.
         return F.conv2d(inputs, self.kernel, stride=2, padding=1, groups=self.channels)
 
 
@@ -72,6 +78,7 @@ class EncoderStage(nn.Module):
         self.downsample = Downsample(out_channels, downsample)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        # Extract detail before reducing the spatial resolution.
         return self.downsample(self.residual(inputs))
 
 
@@ -111,6 +118,7 @@ class DetailEncoder(nn.Module):
             EncoderStage(source, target, downsample)
             for source, target in itertools.pairwise(channels)
         )
+        # Record the channel widths expected by the downstream projections.
         self.output_channels = {
             "p2": channels[0],
             "p4": channels[1],
@@ -125,6 +133,7 @@ class DetailEncoder(nn.Module):
     def forward(self, reference: torch.Tensor) -> dict[str, torch.Tensor]:
         hidden = self.stem(reference)
         outputs: dict[str, torch.Tensor] = {"p2": hidden}
+        # Save intermediate scales so later stages can reuse fine detail.
         for index, stage in enumerate(self.stages, start=1):
             hidden = stage(hidden)
             outputs[f"p{2 ** (index + 1)}"] = hidden
@@ -138,6 +147,7 @@ class DetailEncoder(nn.Module):
 
     @staticmethod
     def _ensure_grid(features: torch.Tensor, size: int) -> torch.Tensor:
+        # Skip resizing when the requested grid is already available.
         if features.shape[-2:] == (size, size):
             return features
         if features.shape[-2] >= size and features.shape[-1] >= size:

@@ -1,5 +1,7 @@
 """v2.1 native-detail refinement and four-route 128px selection."""
 
+# Native detail is an additional candidate for the 128 px selector.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -10,6 +12,7 @@ from torch.nn import functional as F
 
 from .detail_encoder import ResidualBlock
 from .hierarchy128 import HierarchicalRenderer128
+from .spatial import colour_edges
 
 
 class NativeDetailHead128(nn.Module):
@@ -31,6 +34,7 @@ class NativeDetailHead128(nn.Module):
             raise ValueError("patch_size must divide 128")
         self.maximum_detail_delta = float(maximum_detail_delta)
         self.patch_size = int(patch_size)
+        # Project the source and the base render separately before comparing them.
         self.reference_projection = nn.Sequential(
             nn.Conv2d(reference_channels, reference_projection_channels, 1),
             nn.GroupNorm(1, reference_projection_channels),
@@ -62,6 +66,7 @@ class NativeDetailHead128(nn.Module):
                 for _ in range(decoder_blocks)
             ]
         )
+        # Predict the colour change and how strongly to apply it at each pixel.
         self.detail_output = nn.Conv2d(feature_channels, 3, 1)
         self.detail_admission_output = nn.Conv2d(feature_channels, 1, 1)
         selector_channels = feature_channels + 12 + 4
@@ -73,6 +78,7 @@ class NativeDetailHead128(nn.Module):
             nn.GroupNorm(1, feature_channels),
             nn.SiLU(),
         )
+        # The best route still needs permission to replace the base.
         self.route_output = nn.Conv2d(feature_channels, 4, 1)
         self.accept_output = nn.Conv2d(feature_channels, 1, 1)
         self.difficulty_output = nn.Conv2d(feature_channels, 1, 1)
@@ -87,19 +93,6 @@ class NativeDetailHead128(nn.Module):
         nn.init.constant_(self.accept_output.bias, -2.0)
         nn.init.zeros_(self.difficulty_output.weight)
         nn.init.zeros_(self.difficulty_output.bias)
-
-    @staticmethod
-    def _edge(rgb: torch.Tensor) -> torch.Tensor:
-        value = rgb.float() / 255.0
-        horizontal = F.pad(
-            (value[:, :, :, 1:] - value[:, :, :, :-1]).abs().mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (value[:, :, 1:, :] - value[:, :, :-1, :]).abs().mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
 
     def forward(
         self,
@@ -123,27 +116,31 @@ class NativeDetailHead128(nn.Module):
                 (nearest_rgb - area_rgb) / 32.0,
                 (area_rgb - up64_rgb) / 32.0,
                 (base_v20_rgb - up64_rgb) / 16.0,
-                self._edge(nearest_rgb)[:, None],
-                self._edge(area_rgb)[:, None],
-                self._edge(up64_rgb)[:, None],
-                self._edge(base_v20_rgb)[:, None],
+                colour_edges(nearest_rgb)[:, None],
+                colour_edges(area_rgb)[:, None],
+                colour_edges(up64_rgb)[:, None],
+                colour_edges(base_v20_rgb)[:, None],
                 nearest_alpha[:, None],
                 area_alpha[:, None],
             ),
             dim=1,
         )
         hidden = self.decoder(self.input_projection(features))
+        # Limit how far the native proposal can move each colour channel.
         detail_delta = (
             self.detail_output(hidden).tanh() * self.maximum_detail_delta
         )
         detail_admission_logits = self.detail_admission_output(hidden)
         detail_admission = detail_admission_logits.sigmoid()
+        # Scale the detail correction by how strongly the head favours it.
         native_candidate = (
             up64_rgb + detail_admission * detail_delta
         ).clamp(0.0, 255.0)
+        # Keep the route order consistent with the selector's output channels.
         route_candidates = torch.stack(
             (nearest_rgb, area_rgb, up64_rgb, native_candidate), dim=1
         )
+        # Show the selector where the candidates disagree.
         candidate_difference = (
             route_candidates - base_v20_rgb[:, None]
         ) / max(self.maximum_detail_delta, 1.0)
@@ -157,6 +154,7 @@ class NativeDetailHead128(nn.Module):
                 dim=1,
             )
         )
+        # Pool the evidence before scoring the patch as a whole.
         patch = F.avg_pool2d(
             selector_features, self.patch_size, self.patch_size
         )
@@ -179,6 +177,7 @@ class NativeDetailRenderer128(nn.Module):
     """Frozen v2.0 plus native D128 detail and guarded four-route selection."""
 
     max_resolution = 128
+    # These names follow the order of the candidate tensor.
     route_names = ("nearest", "area", "up64", "native")
 
     def __init__(
@@ -216,6 +215,7 @@ class NativeDetailRenderer128(nn.Module):
         self.minimum_reference_disagreement = float(
             minimum_reference_disagreement
         )
+        # The detail grid controls how far neighbouring pixels share a correction.
         self.native_detail_strength = float(native_detail_strength)
         self.native_detail_block_size = int(native_detail_block_size)
         if 128 % self.native_detail_block_size:
@@ -262,18 +262,6 @@ class NativeDetailRenderer128(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> NativeDetailRenderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.base_renderer.eval()
-        return self
-
-    def load_base_state(self, state: Mapping[str, torch.Tensor]) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.freeze_base()
-
     def forward(
         self,
         reference: torch.Tensor,
@@ -282,6 +270,7 @@ class NativeDetailRenderer128(nn.Module):
     ) -> dict[str, torch.Tensor]:
         with torch.no_grad():
             base = self.base_renderer(reference)
+            # Decode the lower stage once so the selector can reuse its pixels.
             base_pixels = self.base_renderer.decode128(base)
         proposal = self.detail_head(
             base["reference128"],
@@ -294,20 +283,24 @@ class NativeDetailRenderer128(nn.Module):
             base["area_alpha_coverage128"],
         )
         raw_native = proposal["native_candidate128_rgb"]
+        # Isolate the correction before smoothing it across nearby pixels.
         raw_detail = raw_native - base_pixels[:, :3].float()
         coherent_detail = F.avg_pool2d(
             raw_detail,
             self.native_detail_block_size,
             self.native_detail_block_size,
         )
+        # Spread each averaged correction back over its original footprint.
         coherent_detail = F.interpolate(
             coherent_detail, size=(128, 128), mode="nearest"
         )
+        # Add the shared correction back to the full-resolution colours.
         native_candidate = (
             base_pixels[:, :3].float()
             + self.native_detail_strength * coherent_detail
         ).clamp(0.0, 255.0)
         route_candidates = proposal["route_candidates128_rgb"].clone()
+        # Replace the native slot with the spatially consistent proposal.
         route_candidates[:, 3] = native_candidate
         proposal = {
             **proposal,
@@ -319,6 +312,7 @@ class NativeDetailRenderer128(nn.Module):
         probability_patch = proposal[
             "route128_logits_patch_v21"
         ].float().softmax(dim=1)
+        # Route confidence and permission to edit are separate predictions.
         confidence_patch, route_patch = probability_patch.max(dim=1)
         accept_probability_patch = proposal[
             "accept128_logits_patch_v21"
@@ -329,6 +323,7 @@ class NativeDetailRenderer128(nn.Module):
             else float(route_confidence_threshold)
         )
         accepted_patch = accept_probability_patch >= threshold
+        # Check how much the reference disagrees with the existing render.
         reference_disagreement = (
             base["area128_rgb"] - base["up64_rgb"]
         ).abs().mean(dim=(1, 2, 3)) / 255.0
@@ -336,12 +331,14 @@ class NativeDetailRenderer128(nn.Module):
             reference_disagreement
             >= self.minimum_reference_disagreement
         )
+        # A confident patch still needs the image to qualify for this specialist.
         accepted_patch = accepted_patch & specialist_route[:, None, None]
         route_patch = torch.where(
             specialist_route[:, None, None],
             torch.full_like(route_patch, 3),
             route_patch,
         )
+        # Expand patch indices before gathering individual pixel colours.
         route = F.interpolate(
             route_patch[:, None].float(), size=(128, 128), mode="nearest"
         )[:, 0].long()
@@ -349,6 +346,7 @@ class NativeDetailRenderer128(nn.Module):
             accepted_patch[:, None].float(), size=(128, 128), mode="nearest"
         )[:, 0].bool()
         gather = route[:, None, None].expand(-1, 1, 3, -1, -1)
+        # Take RGB from the chosen route at each output pixel.
         routed = proposal["route_candidates128_rgb"].gather(1, gather).squeeze(1)
         selected_rgb = torch.where(
             accepted[:, None], routed, base_pixels[:, :3].float()
@@ -368,24 +366,3 @@ class NativeDetailRenderer128(nn.Module):
             "accepted_route128_v21": accepted,
             "selected128_rgb": selected_rgb,
         }
-
-    def decode128(self, outputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        return self.base_renderer._decode_rgb(
-            outputs["selected128_rgb"], outputs["alpha_coverage128"]
-        )
-
-    def decode_native128(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self.base_renderer._decode_rgb(
-            outputs["native_candidate128_rgb"],
-            outputs["alpha_coverage128"],
-        )
-
-    @torch.inference_mode()
-    def predict(self, reference: torch.Tensor, resolution: int = 128) -> torch.Tensor:
-        if resolution in (32, 64):
-            return self.base_renderer.predict(reference, resolution=resolution)
-        if resolution != 128:
-            raise ValueError("v2.1 supports 32px, 64px, and 128px output")
-        return self.decode128(self(reference))

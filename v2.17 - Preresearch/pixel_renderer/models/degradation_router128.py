@@ -1,5 +1,7 @@
 """v2.8 degradation-aware 32px routing with causal downstream recomputation."""
 
+# When the 32 px choice changes, rebuild the larger outputs from that choice.
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -10,6 +12,7 @@ from torch.nn import functional as F
 
 from .coupled_cascade128 import CoupledCascadeRenderer128
 from .detail_encoder import ResidualBlock
+from .spatial import colour_edges
 
 
 class DegradationUtilityHead32(nn.Module):
@@ -32,6 +35,7 @@ class DegradationUtilityHead32(nn.Module):
             nn.GroupNorm(1, projection_channels),
             nn.SiLU(),
         )
+        # Project the source measurements into the same grid as the image features.
         self.signature_projection = nn.Sequential(
             nn.Linear(self.signature_channels, signature_projection_channels),
             nn.SiLU(),
@@ -53,6 +57,7 @@ class DegradationUtilityHead32(nn.Module):
         self.decoder = nn.Sequential(
             *[ResidualBlock(feature_channels, feature_channels) for _ in range(decoder_blocks)]
         )
+        # Predict expected gain and uncertainty with separate weights.
         self.utility_output = nn.Linear(
             feature_channels + signature_projection_channels,
             self.candidate_count - 1,
@@ -65,19 +70,6 @@ class DegradationUtilityHead32(nn.Module):
         nn.init.constant_(self.utility_output.bias, -1.0)
         nn.init.zeros_(self.log_variance_output.weight)
         nn.init.zeros_(self.log_variance_output.bias)
-
-    @staticmethod
-    def _edge(candidate: torch.Tensor) -> torch.Tensor:
-        rgb = candidate[:, :3].float() / 255.0
-        horizontal = F.pad(
-            (rgb[:, :, :, 1:] - rgb[:, :, :, :-1]).abs().mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (rgb[:, :, 1:, :] - rgb[:, :, :-1, :]).abs().mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
 
     def forward(
         self,
@@ -92,11 +84,13 @@ class DegradationUtilityHead32(nn.Module):
             align_corners=False,
         )
         projected_signature = self.signature_projection(signature)
+        # Share the image-level signature across the spatial grid.
         signature_map = projected_signature[:, :, None, None].expand(-1, -1, 32, 32)
         values = candidates.float()
+        # Use the first candidate as the reference for every difference.
         deltas = values[:, 1:] - values[:, :1]
         edges = torch.stack(
-            [self._edge(values[:, index]) for index in range(self.candidate_count)],
+            [colour_edges(values[:, index]) for index in range(self.candidate_count)],
             dim=1,
         )
         features = torch.cat(
@@ -110,6 +104,7 @@ class DegradationUtilityHead32(nn.Module):
             dim=1,
         )
         hidden = self.decoder(self.input_projection(features))
+        # Summarise each feature map before making an image-wide decision.
         pooled = torch.cat((hidden.mean(dim=(2, 3)), projected_signature), dim=1)
         utility = self.utility_output(pooled)
         log_variance = self.log_variance_output(pooled).clamp(-4.0, 4.0)
@@ -139,6 +134,7 @@ class DegradationAwareRenderer128(nn.Module):
         grid_threshold32: float = 1.0e9,
     ) -> None:
         super().__init__()
+        # Every alternative needs its own minimum gain.
         if len(candidate_thresholds32) != 4:
             raise ValueError("candidate_thresholds32 must contain four values")
         self.base_renderer = CoupledCascadeRenderer128.from_config(base_renderer_config)
@@ -181,24 +177,14 @@ class DegradationAwareRenderer128(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> DegradationAwareRenderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.base_renderer.eval()
-        return self
-
-    def load_base_state(self, state: Mapping[str, torch.Tensor]) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.freeze_base()
-
     @staticmethod
     def degradation_signature(
         reference: torch.Tensor, grid_errors: torch.Tensor
     ) -> torch.Tensor:
+        # Measure how much detail survives a trip through smaller grids.
         thumbnail = F.interpolate(reference.float(), size=(256, 256), mode="area")
         errors = []
+        # Try several grids and filters to see which best reconstructs the input.
         for resolution in (32, 64, 128):
             for mode in ("nearest-exact", "area", "bilinear", "bicubic"):
                 if mode in ("bilinear", "bicubic"):
@@ -212,6 +198,7 @@ class DegradationAwareRenderer128(nn.Module):
                     reduced = F.interpolate(
                         thumbnail, size=(resolution, resolution), mode=mode
                     )
+                # Bring the reduced view back to a common size before comparing errors.
                 reconstructed = F.interpolate(
                     reduced, size=(256, 256), mode="nearest-exact"
                 )
@@ -219,6 +206,7 @@ class DegradationAwareRenderer128(nn.Module):
         rgb = thumbnail[:, :3]
         horizontal = (rgb[:, :, :, 1:] - rgb[:, :, :, :-1]).abs()
         vertical = (rgb[:, :, 1:, :] - rgb[:, :, :-1, :]).abs()
+        # Add directional detail measurements to the resize errors.
         global_features = (
             horizontal.mean(dim=(1, 2, 3)),
             horizontal.std(dim=(1, 2, 3)),
@@ -241,6 +229,7 @@ class DegradationAwareRenderer128(nn.Module):
     @staticmethod
     def _local_projection(source: torch.Tensor, guide: torch.Tensor) -> torch.Tensor:
         rgb = source[:, :3].float()
+        # Repeat border pixels when looking up neighbours at the edge.
         padded = F.pad(rgb, (1, 1, 1, 1), mode="replicate")
         options = torch.stack(
             [
@@ -250,6 +239,7 @@ class DegradationAwareRenderer128(nn.Module):
             ],
             dim=1,
         )
+        # Pick an existing local colour to approximate the target.
         distance = (options - guide[:, None, :3].float()).abs().mean(dim=2)
         choice = distance.argmin(dim=1)
         selected = options.gather(
@@ -262,6 +252,7 @@ class DegradationAwareRenderer128(nn.Module):
     ) -> torch.Tensor:
         nearest = self.base_renderer._decode_reference(reference, 32, "nearest")
         area = self.base_renderer._decode_reference(reference, 32, "area")
+        # Give both resize candidates the base silhouette so only colour varies.
         nearest = self._with_base_alpha(nearest, base32)
         area = self._with_base_alpha(area, base32)
         phase_medoid = self._local_projection(nearest, area)
@@ -271,14 +262,18 @@ class DegradationAwareRenderer128(nn.Module):
     def _select32(
         self, candidates: torch.Tensor, score: torch.Tensor, grid_error: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Match each alternative to its threshold in checkpoint order.
         thresholds = torch.tensor(
             self.candidate_thresholds32, device=score.device, dtype=score.dtype
         )
         eligible = score >= thresholds[None]
         eligible = eligible & (grid_error[:, None] <= self.grid_threshold32)
+        # Mask out ineligible routes before ranking the remaining proposals.
         guarded = torch.where(eligible, score, torch.full_like(score, -1.0e9))
         _best, proposal = guarded.max(dim=1)
+        # If every proposal was masked out, keep the base.
         accepted = eligible.any(dim=1)
+        # Keep the base wherever the winning proposal fails the threshold.
         choice = torch.where(accepted, proposal + 1, torch.zeros_like(proposal))
         return self.base_renderer._gather(candidates, choice), choice, accepted
 
@@ -290,8 +285,10 @@ class DegradationAwareRenderer128(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         nearest = self.base_renderer._decode_reference(reference, 64, "nearest")
         area = self.base_renderer._decode_reference(reference, 64, "area")
+        # Build the hierarchy candidate from the updated 32 px choice.
         hierarchy = self.base_renderer._hierarchy_candidate(base["base64_v27"], selected32)
         candidates = torch.stack((base["base64_v27"], nearest, area, hierarchy), dim=1)
+        # Reuse the original scoring head with the new set of candidates.
         gains = self.base_renderer.utility64(
             base["reference128"], candidates, base["grid_errors_v25"]
         )
@@ -317,6 +314,7 @@ class DegradationAwareRenderer128(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         nearest = self.base_renderer._decode_reference(reference, 128, "nearest")
         area = self.base_renderer._decode_reference(reference, 128, "area")
+        # The revised 64 px selection supplies colours for the last stage.
         hierarchy = self.base_renderer._hierarchy_candidate(base["base128_v27"], selected64)
         candidates = torch.stack((base["base128_v27"], nearest, area, hierarchy), dim=1)
         gains = self.base_renderer.utility128(
@@ -344,8 +342,10 @@ class DegradationAwareRenderer128(nn.Module):
         with torch.no_grad():
             base = self.base_renderer(reference, cascade_resolution=cascade_resolution)
             candidates32 = self._candidates32(reference, base["selected32"])
+            # Compute the source signature once for all the 32 px options.
             signature = self.degradation_signature(reference, base["grid_errors_v25"])
         utility = self.utility_head32(base["reference128"], candidates32, signature)
+        # Convert log variance to standard deviation before penalising uncertain edits.
         uncertainty = utility["predicted_log_variance32_v28"].mul(0.5).exp()
         score = utility["predicted_utility32_v28"] - self.uncertainty_penalty * uncertainty
         selected32, choice32, accepted32 = self._select32(
@@ -365,6 +365,7 @@ class DegradationAwareRenderer128(nn.Module):
         if cascade_resolution == 32:
             return outputs32
         with torch.no_grad():
+            # Only rebuild the larger grids when the caller requested them.
             selected64, cascade64 = self._recompute64(reference, base, selected32)
         outputs64 = {
             **outputs32,
@@ -382,17 +383,3 @@ class DegradationAwareRenderer128(nn.Module):
             "base128_v28": base["base128_v27"],
             "selected128_pixels_v28": selected128,
         }
-
-    def decode128(self, outputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        return outputs["selected128_pixels_v28"]
-
-    @torch.inference_mode()
-    def predict(self, reference: torch.Tensor, resolution: int = 128) -> torch.Tensor:
-        if resolution not in (32, 64, 128):
-            raise ValueError("v2.8 supports 32px, 64px, and 128px output")
-        outputs = self(reference, cascade_resolution=resolution)
-        if resolution == 32:
-            return outputs["selected32"]
-        if resolution == 64:
-            return outputs["selected64"]
-        return self.decode128(outputs)

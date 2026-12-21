@@ -1,5 +1,7 @@
 """Hierarchical native 32px -> 64px deterministic renderer."""
 
+# The 64 px stage uses the 32 px render as a spatial guide.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -39,6 +41,7 @@ class HierarchicalRenderer64(nn.Module):
         self.renderer32 = DeterministicRenderer32.from_config(
             renderer32_config
         )
+        # Match the projection to the encoder's actual 64 px feature width.
         d64_channels = int(
             tuple(
                 renderer32_config.get(
@@ -51,6 +54,7 @@ class HierarchicalRenderer64(nn.Module):
             nn.GroupNorm(1, hidden_channels),
             nn.SiLU(),
         )
+        # Embed the coarse sprite before fusing it with reference detail.
         self.adapter32_64 = CoarseAdapter32To64(
             hidden_channels,
             embedding_channels=adapter_embedding_dim,
@@ -66,6 +70,7 @@ class HierarchicalRenderer64(nn.Module):
             nn.GroupNorm(1, hidden_channels),
             nn.SiLU(),
         )
+        # Learn a position signal specifically for the larger grid.
         self.position64 = nn.Parameter(
             torch.empty(1, hidden_channels, 64, 64)
         )
@@ -130,22 +135,6 @@ class HierarchicalRenderer64(nn.Module):
         for parameter in self.renderer32.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> HierarchicalRenderer64:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        if self.freeze_renderer32:
-            self.renderer32.eval()
-        return self
-
-    def load_renderer32_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.renderer32.load_state_dict(state, strict=True)
-        if self.freeze_renderer32:
-            self.freeze_design_stage()
-
     @staticmethod
     def _guides64(
         reference: torch.Tensor,
@@ -156,6 +145,7 @@ class HierarchicalRenderer64(nn.Module):
             mode="area",
         )
         guide_rgb = ((rgb + 1.0) * 127.5).round().clamp(0, 255).long()
+        # Keep fractional coverage for edges that cross a pixel.
         if reference.shape[1] < 4:
             alpha_coverage = torch.ones(
                 reference.shape[0],
@@ -178,6 +168,7 @@ class HierarchicalRenderer64(nn.Module):
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         context = torch.no_grad() if self.freeze_renderer32 else torch.enable_grad()
         with context:
+            # Run the encoder once and share its features across both sizes.
             details = self.renderer32.encoder(reference[:, :3])
             f32 = self.renderer32.pyramid(
                 {"d32": details["d32"]}
@@ -199,6 +190,7 @@ class HierarchicalRenderer64(nn.Module):
         use_coarse: bool = True,
     ) -> dict[str, torch.Tensor]:
         details, predicted32 = self._design_features(reference)
+        # The caller can supply the miniature used for conditioning.
         if condition32 is None:
             pixels32 = predicted32
         elif condition32_teacher_mask is None:
@@ -207,7 +199,9 @@ class HierarchicalRenderer64(nn.Module):
             teacher = condition32_teacher_mask.bool().reshape(-1, 1, 1, 1)
             pixels32 = torch.where(teacher, condition32, predicted32)
         reference64 = self.reference64_projection(details["d64"])
+        # Align the coarse sprite with the reference features on the 64 px grid.
         coarse64 = self.adapter32_64(pixels32)
+        # A batch mask can suppress the coarse features for individual examples.
         if coarse_keep_mask is not None:
             coarse64 = coarse64 * coarse_keep_mask.reshape(
                 -1, 1, 1, 1
@@ -215,6 +209,7 @@ class HierarchicalRenderer64(nn.Module):
         if not use_coarse:
             coarse64 = torch.zeros_like(coarse64)
         guide_rgb, guide_alpha, alpha_coverage = self._guides64(reference)
+        # Keep the silhouette available alongside the colour guide.
         guide_features = torch.cat(
             (
                 guide_rgb.float() / 127.5 - 1.0,
@@ -224,6 +219,7 @@ class HierarchicalRenderer64(nn.Module):
             dim=1,
         )
         guide64 = self.guide64_projection(guide_features)
+        # Fuse source detail, the coarse sprite and the colour guide.
         hidden = self.fusion(
             torch.cat((reference64, coarse64, guide64), dim=1)
         )
@@ -276,21 +272,11 @@ class HierarchicalRenderer64(nn.Module):
             rgb_edit_threshold=self.rgb_edit_threshold,
             alpha_edit_threshold=self.alpha_edit_threshold,
         )
+        # Keep the decoded alpha unless coverage was explicitly requested.
         if not self.coverage_alpha:
             return output
+        # Apply the alpha decision after decoding the colour channels.
         alpha = (
             logits["alpha_coverage"] >= 0.5
         ).long()
         return torch.cat((output[:, :3], alpha[:, None]), dim=1)
-
-    @torch.inference_mode()
-    def predict(
-        self,
-        reference: torch.Tensor,
-        resolution: int = 64,
-    ) -> torch.Tensor:
-        if resolution == 32:
-            return self.renderer32.predict(reference)
-        if resolution != 64:
-            raise ValueError("v1.0 supports only 32px and 64px output")
-        return self.decode64(self(reference))

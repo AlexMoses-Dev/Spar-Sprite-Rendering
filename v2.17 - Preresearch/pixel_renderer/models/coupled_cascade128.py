@@ -1,5 +1,7 @@
 """v2.7 jointly routed 32 -> 64 -> 128 pixel-art cascade."""
 
+# The routing heads score choices across the three output sizes.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -10,6 +12,7 @@ from torch.nn import functional as F
 
 from .detail_encoder import ResidualBlock
 from .pixel_art_refinement128 import PixelArtRefinementRenderer128
+from .spatial import colour_edges
 
 
 class ScaleUtilityHead(nn.Module):
@@ -32,6 +35,7 @@ class ScaleUtilityHead(nn.Module):
             nn.GroupNorm(1, projection_channels),
             nn.SiLU(),
         )
+        # Include the candidates, their differences and their edges in the score.
         input_channels = (
             projection_channels
             + 4 * candidate_count
@@ -51,25 +55,13 @@ class ScaleUtilityHead(nn.Module):
         nn.init.zeros_(self.output.weight)
         nn.init.constant_(self.output.bias, -1.0)
 
-    @staticmethod
-    def _edge(candidate: torch.Tensor) -> torch.Tensor:
-        rgb = candidate[:, :3].float() / 255.0
-        horizontal = F.pad(
-            (rgb[:, :, :, 1:] - rgb[:, :, :, :-1]).abs().mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (rgb[:, :, 1:, :] - rgb[:, :, :-1, :]).abs().mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
-
     def forward(
         self,
         reference_features: torch.Tensor,
         candidates: torch.Tensor,
         grid_errors: torch.Tensor,
     ) -> torch.Tensor:
+        # The candidates set the working resolution of this head.
         size = candidates.shape[-1]
         reference = F.interpolate(
             self.reference_projection(reference_features),
@@ -79,9 +71,11 @@ class ScaleUtilityHead(nn.Module):
         )
         values = candidates.float()
         base = values[:, :1]
+        # Express each alternative as a change from the base image.
         deltas = values[:, 1:] - base
+        # Edge maps let the scorer compare sharpness as well as colour.
         edges = torch.stack(
-            [self._edge(values[:, index]) for index in range(self.candidate_count)],
+            [colour_edges(values[:, index]) for index in range(self.candidate_count)],
             dim=1,
         )
         grids = grid_errors[:, :, None, None].expand(-1, -1, size, size)
@@ -96,6 +90,7 @@ class ScaleUtilityHead(nn.Module):
             dim=1,
         )
         hidden = self.decoder(self.input_projection(features))
+        # Pool spatial evidence before scoring the alternatives.
         pooled = hidden.mean(dim=(2, 3))
         return self.output(torch.cat((pooled, grid_errors), dim=1))
 
@@ -128,6 +123,7 @@ class CoupledCascadeRenderer128(nn.Module):
             "feature_channels": feature_channels,
             "decoder_blocks": decoder_blocks,
         }
+        # Each size learns its own estimate of the benefit of switching.
         self.utility32 = ScaleUtilityHead(3, **common)
         self.utility64 = ScaleUtilityHead(4, **common)
         self.utility128 = ScaleUtilityHead(4, **common)
@@ -163,20 +159,9 @@ class CoupledCascadeRenderer128(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> CoupledCascadeRenderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.base_renderer.eval()
-        return self
-
-    def load_base_state(self, state: Mapping[str, torch.Tensor]) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.freeze_base()
-
     @staticmethod
     def _decode_reference(reference: torch.Tensor, resolution: int, mode: str) -> torch.Tensor:
+        # Nearest sampling uses pixel centres to match the image codec.
         if mode == "area":
             reduced = F.interpolate(reference, size=(resolution, resolution), mode="area")
         else:
@@ -191,6 +176,7 @@ class CoupledCascadeRenderer128(nn.Module):
 
     @staticmethod
     def _gather(candidates: torch.Tensor, choice: torch.Tensor) -> torch.Tensor:
+        # Use one source index per image across the whole RGBA grid.
         return candidates.gather(
             1,
             choice[:, None, None, None, None].expand(
@@ -205,19 +191,24 @@ class CoupledCascadeRenderer128(nn.Module):
         threshold: float,
         admission: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Compare the best predicted gain with the cost of switching.
         best_gain, proposal = gains.max(dim=1)
         accepted = (best_gain >= float(threshold)) & admission
+        # Slot zero is the base render. Accepted proposals start at slot one.
         choice = torch.where(accepted, proposal + 1, torch.zeros_like(proposal))
         selected = CoupledCascadeRenderer128._gather(candidates, choice)
         return selected, choice, best_gain, accepted
 
     @staticmethod
     def _hierarchy_candidate(base: torch.Tensor, lower: torch.Tensor) -> torch.Tensor:
+        # Work out how far the smaller sprite needs to scale up.
         resolution = base.shape[-1]
         lower_size = lower.shape[-1]
         rgb = lower[:, :3].float()
+        # Pad the smaller grid so edge pixels get a full neighbourhood too.
         padded = F.pad(rgb, (1, 1, 1, 1), mode="replicate")
         options = []
+        # Give each output pixel colours from the surrounding lower-resolution cells.
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 shifted = padded[:, :, 1 + dy : 1 + dy + lower_size, 1 + dx : 1 + dx + lower_size]
@@ -227,11 +218,13 @@ class CoupledCascadeRenderer128(nn.Module):
                     )
                 )
         palette = torch.stack(options, dim=1)
+        # Find the closest colour available in the smaller sprite's neighbourhood.
         distance = (palette - base[:, None, :3].float()).abs().mean(dim=2)
         choice = distance.argmin(dim=1)
         selected_rgb = palette.gather(
             1, choice[:, None, None].expand(-1, 1, 3, resolution, resolution)
         )[:, 0].round().long()
+        # Keep the original silhouette when swapping colours.
         alpha = base[:, 3:4].long()
         return torch.cat((selected_rgb * alpha, alpha), dim=1)
 
@@ -250,6 +243,7 @@ class CoupledCascadeRenderer128(nn.Module):
             base = self.base_renderer(reference)
             nearest32 = self._decode_reference(reference, 32, "nearest")
             area32 = self._decode_reference(reference, 32, "area")
+            # The first stage can already choose between the model and two resizes.
             candidates32 = torch.stack((base["selected32"], nearest32, area32), dim=1)
         gains32 = self.utility32(base["reference128"], candidates32, base["grid_errors_v25"])
         selected32, choice32, best32, accepted32 = self._select(
@@ -274,6 +268,7 @@ class CoupledCascadeRenderer128(nn.Module):
         with torch.no_grad():
             nearest64 = self._decode_reference(reference, 64, "nearest")
             area64 = self._decode_reference(reference, 64, "area")
+            # Feed the selected miniature into the 64 px candidate set.
             hierarchy64 = self._hierarchy_candidate(base["selected64"], selected32)
             candidates64 = torch.stack(
                 (base["selected64"], nearest64, area64, hierarchy64), dim=1
@@ -299,6 +294,7 @@ class CoupledCascadeRenderer128(nn.Module):
             return outputs64
 
         with torch.no_grad():
+            # Decode the base before comparing it with the larger alternatives.
             base128 = self.base_renderer.decode128(base)
             nearest128 = self._decode_reference(reference, 128, "nearest")
             area128 = self._decode_reference(reference, 128, "area")
@@ -323,17 +319,3 @@ class CoupledCascadeRenderer128(nn.Module):
             "base128_v27": base128,
             "selected128_pixels_v27": selected128,
         }
-
-    def decode128(self, outputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        return outputs["selected128_pixels_v27"]
-
-    @torch.inference_mode()
-    def predict(self, reference: torch.Tensor, resolution: int = 128) -> torch.Tensor:
-        if resolution not in (32, 64, 128):
-            raise ValueError("v2.7 supports 32px, 64px, and 128px output")
-        outputs = self(reference, cascade_resolution=resolution)
-        if resolution == 32:
-            return outputs["selected32"]
-        if resolution == 64:
-            return outputs["selected64"]
-        return self.decode128(outputs)

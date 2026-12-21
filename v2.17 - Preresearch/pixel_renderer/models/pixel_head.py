@@ -1,5 +1,7 @@
 """Factorised categorical R -> G -> B pixel output head."""
 
+# Green depends on red, and blue depends on both earlier channel choices.
+
 from __future__ import annotations
 
 import torch
@@ -16,11 +18,13 @@ class FactorizedPixelHead(nn.Module):
         edit_gate_hidden_channels: int = 0,
     ) -> None:
         super().__init__()
+        # Signed byte differences run from -255 through 255, giving 511 classes.
         colour_classes = 511 if relative_colour else 256
         self.red_logits = nn.Conv2d(hidden_channels, colour_classes, 1)
         self.green_logits = nn.Conv2d(hidden_channels, colour_classes, 1)
         self.blue_logits = nn.Conv2d(hidden_channels, colour_classes, 1)
         self.alpha_logits = nn.Conv2d(hidden_channels, 2, 1)
+        # Embed the earlier channel choices before predicting the next one.
         self.red_embedding = nn.Embedding(256, embedding_dim)
         self.green_embedding = nn.Embedding(256, embedding_dim)
         self.red_project = nn.Linear(embedding_dim, hidden_channels)
@@ -29,6 +33,7 @@ class FactorizedPixelHead(nn.Module):
         self.sparse_correction = sparse_correction
         if sparse_correction:
             if edit_gate_hidden_channels > 0:
+                # The colour and silhouette gates can approve different sets of edits.
                 self.rgb_edit_logits = nn.Sequential(
                     nn.Conv2d(
                         hidden_channels,
@@ -61,6 +66,7 @@ class FactorizedPixelHead(nn.Module):
     def _project(
         embedding: nn.Embedding, projection: nn.Linear, values: torch.Tensor
     ) -> torch.Tensor:
+        # Reuse the selected channel value as spatial context.
         conditioning = projection(embedding(values.long()))
         return conditioning.permute(0, 3, 1, 2).contiguous()
 
@@ -74,6 +80,7 @@ class FactorizedPixelHead(nn.Module):
         guide_strength: float = 0.0,
         identity_bias: float = 0.0,
     ) -> dict[str, torch.Tensor]:
+        # Red is the first channel, so it only needs the decoder features.
         red = self._apply_guide(
             self._apply_identity_bias(
                 self._to_absolute_logits(
@@ -86,7 +93,9 @@ class FactorizedPixelHead(nn.Module):
             None if guide_rgb is None else guide_rgb[:, 0],
             guide_strength,
         )
+        # Use the supplied channel during teacher forcing and the prediction otherwise.
         red_values = target[:, 0] if target is not None else red.argmax(dim=1)
+        # Condition green on the red value chosen for this pixel.
         hidden_green = hidden + self._project(
             self.red_embedding, self.red_project, red_values
         )
@@ -103,6 +112,7 @@ class FactorizedPixelHead(nn.Module):
             guide_strength,
         )
         green_values = target[:, 1] if target is not None else green.argmax(dim=1)
+        # Blue can use both earlier colour choices.
         hidden_blue = hidden_green + self._project(
             self.green_embedding, self.green_project, green_values
         )
@@ -126,6 +136,7 @@ class FactorizedPixelHead(nn.Module):
         if self.sparse_correction:
             if guide_rgb is None or guide_alpha is None:
                 raise ValueError("sparse correction requires RGB and alpha guides")
+            # Share the guide features between the colour and alpha gates.
             gate_features = hidden if gate_hidden is None else gate_hidden
             outputs.update(
                 {
@@ -149,6 +160,7 @@ class FactorizedPixelHead(nn.Module):
         values = torch.arange(
             256, device=logits.device, dtype=logits.dtype
         ).reshape(1, 256, 1, 1)
+        # Colours farther from the guide receive a larger distance penalty.
         distance = (values - guide[:, None].to(logits.dtype)).abs()
         return logits - strength * distance
 
@@ -161,6 +173,7 @@ class FactorizedPixelHead(nn.Module):
         """Add a skip-like prior to the exact reference-derived colour."""
         if guide is None or bias <= 0:
             return logits
+        # Bias the colour already present in the guide.
         indices = guide[:, None].long()
         values = torch.full_like(indices, bias, dtype=logits.dtype)
         return logits.scatter_add(1, indices, values)
@@ -174,7 +187,9 @@ class FactorizedPixelHead(nn.Module):
             return logits
         if guide is None:
             raise ValueError("relative colour prediction requires an RGB guide")
+        # Enumerate output bytes before looking up their relative scores.
         absolute = torch.arange(256, device=logits.device).reshape(1, 256, 1, 1)
+        # Translate absolute colours into offsets from the guide for lookup.
         residual_indices = absolute - guide[:, None] + 255
         residual_indices = residual_indices.expand(-1, -1, *guide.shape[-2:])
         return logits.gather(1, residual_indices)
@@ -187,6 +202,7 @@ class FactorizedPixelHead(nn.Module):
         rgb_source_margin: float = 0.0,
         rgb_source_edit_threshold: float = 0.5,
     ) -> torch.Tensor:
+        # Decode all three channel distributions on the same pixel grid.
         candidate_rgb = torch.stack(
             [
                 logits["red"].argmax(dim=1),
@@ -197,14 +213,17 @@ class FactorizedPixelHead(nn.Module):
         )
         candidate_alpha = logits["alpha"].argmax(dim=1)
         if "rgb_source_edit" in logits:
+            # First decide whether a replacement is warranted at this pixel.
             source_edit_probability = (
                 logits["rgb_source_edit"].float().softmax(dim=1)[:, 1]
             )
             source_edit = source_edit_probability >= rgb_source_edit_threshold
             source_index = logits["rgb_source_choice"].argmax(dim=1) + 1
+            # Rejected edits keep the decoded base colour in slot zero.
             source_index = torch.where(
                 source_edit, source_index, torch.zeros_like(source_index)
             )
+            # Broadcast the source choice across the three colour channels.
             gather_index = source_index[:, None, None].expand(
                 -1, 1, 3, -1, -1
             )
@@ -213,8 +232,10 @@ class FactorizedPixelHead(nn.Module):
             ).squeeze(1)
         elif "rgb_source" in logits:
             source_logits = logits["rgb_source"].float()
+            # Compare the best alternative with the base score.
             non_guide_score, non_guide_index = source_logits[:, 1:].max(dim=1)
             source_index = non_guide_index + 1
+            # The winning alternative must clear the configured margin.
             source_index = torch.where(
                 non_guide_score - source_logits[:, 0] >= rgb_source_margin,
                 source_index,
@@ -227,6 +248,7 @@ class FactorizedPixelHead(nn.Module):
                 1, gather_index
             ).squeeze(1)
         elif "rgb_edit" in logits:
+            # With no palette router, the gate chooses between prediction and guide.
             rgb_edit_probability = logits["rgb_edit"].float().softmax(dim=1)[:, 1]
             rgb_edit = rgb_edit_probability >= rgb_edit_threshold
             rgb = torch.where(
@@ -237,8 +259,10 @@ class FactorizedPixelHead(nn.Module):
         else:
             return torch.cat((candidate_rgb, candidate_alpha[:, None]), dim=1)
 
+        # Alpha has its own confidence threshold.
         alpha_edit_probability = logits["alpha_edit"].float().softmax(dim=1)[:, 1]
         alpha_edit = alpha_edit_probability >= alpha_edit_threshold
+        # Keep the current silhouette wherever the alpha edit was rejected.
         alpha = torch.where(
             alpha_edit,
             candidate_alpha,

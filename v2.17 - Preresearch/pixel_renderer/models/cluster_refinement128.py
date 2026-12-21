@@ -1,5 +1,7 @@
 """v2.2 hierarchy-aware palette refinement for 128px output."""
 
+# This stage uses palette clusters to refine the inherited 128 px render.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -49,20 +51,9 @@ class ClusterRefinementRenderer128(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> ClusterRefinementRenderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.base_renderer.eval()
-        return self
-
-    def load_base_state(self, state: Mapping[str, torch.Tensor]) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.freeze_base()
-
     @staticmethod
     def _shift(value: torch.Tensor, dy: int, dx: int) -> torch.Tensor:
+        # Replicate the border so a shift cannot wrap across the sprite.
         padded = F.pad(value.float(), (1, 1, 1, 1), mode="replicate")
         y = 1 + dy
         x = 1 + dx
@@ -72,6 +63,7 @@ class ClusterRefinementRenderer128(nn.Module):
         self, rgb128: torch.Tensor, pixels64: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         candidates = []
+        # Collect the neighbouring colours around each output location.
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 shifted = self._shift(pixels64[:, :3], dy, dx)
@@ -81,12 +73,15 @@ class ClusterRefinementRenderer128(nn.Module):
                     )
                 )
         palette = torch.stack(candidates, dim=1)
+        # Compare each pixel with nearby palette colours using mean channel error.
         distance = (palette - rgb128[:, None].float()).abs().mean(dim=2)
         minimum, choice = distance.min(dim=1)
+        # Gather all channels from the closest entry.
         chosen = palette.gather(
             1,
             choice[:, None, None].expand(-1, 1, 3, 128, 128),
         )[:, 0]
+        # Keep the original colour if even the closest match is too far away.
         accepted = minimum <= self.local_palette_threshold
         output = torch.where(accepted[:, None], chosen, rgb128.float())
         return output, accepted
@@ -97,6 +92,7 @@ class ClusterRefinementRenderer128(nn.Module):
             refined_rgb, palette_accepted = self._local_palette_snap(
                 base["selected128_rgb"], base["selected64"]
             )
+        # The image-level check can veto the local colour changes.
         domain_accepted = base["accepted_route128_v21"]
         selected_rgb = torch.where(
             domain_accepted[:, None], refined_rgb, base["selected128_rgb"]
@@ -109,19 +105,3 @@ class ClusterRefinementRenderer128(nn.Module):
             "refined128_rgb_v22": refined_rgb,
             "selected128_rgb_v22": selected_rgb,
         }
-
-    def decode128(self, outputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        return self.base_renderer.base_renderer._decode_rgb(
-            outputs["selected128_rgb_v22"],
-            outputs["alpha_coverage128"],
-        )
-
-    @torch.inference_mode()
-    def predict(
-        self, reference: torch.Tensor, resolution: int = 128
-    ) -> torch.Tensor:
-        if resolution in (32, 64):
-            return self.base_renderer.predict(reference, resolution=resolution)
-        if resolution != 128:
-            raise ValueError("v2.2 supports 32px, 64px, and 128px output")
-        return self.decode128(self(reference))

@@ -25,6 +25,7 @@ def canonicalize_rgba(
     policy = AlphaPolicy(alpha_policy)
     rgba = image.convert("RGBA")
     alpha = rgba.getchannel("A")
+    # Inspect the alpha histogram once to catch any partially visible pixels.
     histogram = alpha.histogram()
     semitransparent = next(
         (value for value, count in enumerate(histogram[1:255], start=1) if count),
@@ -36,6 +37,7 @@ def canonicalize_rgba(
             "use alpha_policy='threshold' to canonicalise"
         )
     if semitransparent is not None:
+        # The threshold policy snaps partial coverage to a binary silhouette.
         alpha = alpha.point([0] * 128 + [255] * 128)
 
     # Pillow performs this mask operation in native code. Apart from being much
@@ -60,6 +62,7 @@ def rgba_to_target_tensor(image: Image.Image) -> torch.Tensor:
     rgba = canonicalize_rgba(image)
     width, height = rgba.size
     flat = torch.frombuffer(bytearray(rgba.tobytes()), dtype=torch.uint8).long()
+    # Pillow stores channels last. The model expects them first.
     tensor = flat.reshape(height, width, 4).permute(2, 0, 1).contiguous()
     tensor[3].floor_divide_(255)
     return tensor
@@ -76,8 +79,10 @@ def rgba_to_reference_tensor(
     """
     rgba = canonicalize_rgba(image)
     width, height = rgba.size
+    # Read the packed bytes before switching to channel-first layout.
     flat = torch.frombuffer(bytearray(rgba.tobytes()), dtype=torch.uint8).float()
     tensor = flat.reshape(height, width, 4).permute(2, 0, 1).contiguous()
+    # Keep alpha on its own scale so the model can use it as a mask.
     rgb = tensor[:3] / 127.5 - 1.0
     if not include_alpha:
         return rgb
@@ -90,13 +95,17 @@ def target_tensor_to_rgba(tensor: torch.Tensor) -> Image.Image:
     if values.ndim != 3:
         raise ValueError(f"expected rank-3 tensor, got shape {tuple(values.shape)}")
     if values.shape[0] == 4:
+        # Accept channel-first predictions at the image boundary.
         values = values.permute(1, 2, 0)
     if values.shape[-1] != 4:
         raise ValueError(f"expected four channels, got shape {tuple(values.shape)}")
+    # Work on a copy so saving the PNG cannot alter the caller's tensor.
     values = values.long().clone()
     values[..., :3].clamp_(0, 255)
+    # Map the model's binary mask to the PNG alpha range.
     values[..., 3] = (values[..., 3] > 0).long() * 255
     values[..., :3] *= (values[..., 3:4] > 0).long()
+    # Pillow expects adjacent RGB and alpha bytes for each pixel.
     array = values.to(torch.uint8).contiguous().numpy()
     return Image.fromarray(array, mode="RGBA")
 

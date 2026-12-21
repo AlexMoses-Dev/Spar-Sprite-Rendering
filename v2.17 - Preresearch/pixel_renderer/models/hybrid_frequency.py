@@ -1,5 +1,7 @@
 """v1.6 guarded high-frequency refinement over adaptive kernels."""
 
+# The frequency head proposes detail on top of the adaptive-kernel result.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -9,7 +11,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .adaptive_kernel import AdaptiveKernelRenderer64
-from .residual_selector import PatchSelector64
+from .spatial import colour_edges, residual_branch
 
 
 class HybridFrequencyHead(nn.Module):
@@ -30,13 +32,14 @@ class HybridFrequencyHead(nn.Module):
             hidden_channels, projection_channels, 1
         )
         input_channels = projection_channels + 11
-        self.local = self._branch(
+        # The branches see the same input at different spatial scales.
+        self.local = residual_branch(
             input_channels, expert_channels, dilation=1
         )
-        self.edge = self._branch(
+        self.edge = residual_branch(
             input_channels, expert_channels, dilation=2
         )
-        self.context = self._branch(
+        self.context = residual_branch(
             input_channels, expert_channels, dilation=4
         )
         self.fusion = nn.Sequential(
@@ -57,6 +60,7 @@ class HybridFrequencyHead(nn.Module):
             nn.GroupNorm(1, expert_channels),
             nn.SiLU(),
         )
+        # Predict the change separately from the decision to use it.
         self.delta_output = nn.Conv2d(expert_channels, 3, 1)
         self.gate_output = nn.Conv2d(expert_channels, 2, 1)
         self.difficulty_output = nn.Conv2d(expert_channels, 1, 1)
@@ -71,36 +75,9 @@ class HybridFrequencyHead(nn.Module):
         self.patch_size = int(patch_size)
 
     @staticmethod
-    def _branch(
-        input_channels: int,
-        hidden_channels: int,
-        *,
-        dilation: int,
-    ) -> nn.Sequential:
-        return nn.Sequential(
-            nn.Conv2d(
-                input_channels,
-                hidden_channels,
-                3,
-                padding=dilation,
-                dilation=dilation,
-            ),
-            nn.GroupNorm(1, hidden_channels),
-            nn.SiLU(),
-            nn.Conv2d(
-                hidden_channels,
-                hidden_channels,
-                3,
-                padding=dilation,
-                dilation=dilation,
-            ),
-            nn.GroupNorm(1, hidden_channels),
-            nn.SiLU(),
-        )
-
-    @staticmethod
     def _high_pass(rgb: torch.Tensor) -> torch.Tensor:
         normalized = rgb.float() / 127.5 - 1.0
+        # Subtract the local average to isolate fine detail.
         return normalized - F.avg_pool2d(
             normalized, 3, 1, 1
         )
@@ -120,11 +97,12 @@ class HybridFrequencyHead(nn.Module):
                 base_rgb.float() / 127.5 - 1.0,
                 (kernel_rgb - base_rgb) / 32.0,
                 self._high_pass(base_rgb),
-                PatchSelector64._guide_edge(guide_rgb),
+                colour_edges(guide_rgb)[:, None],
                 alpha_coverage[:, None],
             ),
             dim=1,
         )
+        # Combine local edges with the wider context before proposing edits.
         fused = self.fusion(
             torch.cat(
                 (
@@ -135,7 +113,9 @@ class HybridFrequencyHead(nn.Module):
                 dim=1,
             )
         )
+        # Predict a small detail correction on top of the existing colours.
         delta = self.delta_output(fused).tanh() * self.max_delta
+        # Pool the features for one routing decision per patch.
         patch_features = F.avg_pool2d(
             fused, self.patch_size, self.patch_size
         )
@@ -173,6 +153,7 @@ class HybridFrequencyRenderer64(nn.Module):
         self.base_renderer = AdaptiveKernelRenderer64.from_config(
             base_renderer_config
         )
+        # Match the expert's input width to the underlying decoder.
         compact = base_renderer_config["base_renderer"]
         hierarchy = compact["hierarchy"]
         hidden_channels = int(
@@ -230,22 +211,6 @@ class HybridFrequencyRenderer64(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> HybridFrequencyRenderer64:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        if self.freeze_base_renderer:
-            self.base_renderer.eval()
-        return self
-
-    def load_base_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        if self.freeze_base_renderer:
-            self.freeze_base()
-
     def forward(
         self,
         reference: torch.Tensor,
@@ -270,6 +235,7 @@ class HybridFrequencyRenderer64(nn.Module):
             base["guide_rgb"],
             base["alpha_coverage"],
         )
+        # Clamp the proposal before the router compares it with the base.
         raw_rgb = (
             base["selected_rgb"] + expert["frequency_delta"]
         ).clamp(0.0, 255.0)
@@ -278,12 +244,14 @@ class HybridFrequencyRenderer64(nn.Module):
             .float()
             .softmax(dim=1)
         )
+        # Channel one gives the probability of editing each patch.
         edit_probability = probabilities[:, 1]
         threshold: float | torch.Tensor
         if route_threshold is None:
             threshold = self.route_threshold
             if self.noncircular_route_threshold is not None:
                 route = base["noncircular_route"]
+                # Select a threshold for each silhouette in the batch.
                 threshold = torch.where(
                     route,
                     torch.full_like(
@@ -305,11 +273,13 @@ class HybridFrequencyRenderer64(nn.Module):
                 dtype=edit_probability.dtype,
             ).reshape(-1, 1, 1)
         edit_patch = edit_probability >= threshold
+        # Spread the patch decision across the corresponding pixels.
         edit_mask = F.interpolate(
             edit_patch[:, None].float(),
             size=(64, 64),
             mode="nearest",
         )[:, 0].bool()
+        # Keep the original RGB wherever the patch gate stayed closed.
         selected_rgb = (
             base["selected_rgb"]
             + expert["frequency_delta"] * edit_mask[:, None]
@@ -338,28 +308,6 @@ class HybridFrequencyRenderer64(nn.Module):
     ) -> torch.Tensor:
         return self._decode_rgb(
             outputs["selected_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_base(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["v1.5_safe_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_production(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["v1.3.1_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_raw(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["raw_frequency_rgb"],
-            outputs["alpha_coverage"],
         )
 
     @torch.inference_mode()

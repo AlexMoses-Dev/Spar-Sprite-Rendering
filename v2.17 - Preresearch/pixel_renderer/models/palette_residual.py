@@ -1,5 +1,7 @@
 """v1.11 learned bounded palette-aware 64px residual."""
 
+# The 64 px head proposes a limited colour adjustment to the base render.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -9,6 +11,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .consolidated import ConsolidatedRenderer64
+from .spatial import colour_edges, residual_branch
 
 
 class PaletteResidualHead64(nn.Module):
@@ -26,6 +29,7 @@ class PaletteResidualHead64(nn.Module):
         super().__init__()
         if 64 % patch_size:
             raise ValueError("patch_size must divide 64")
+        # Bound the initial edit and the subsequent palette adjustment separately.
         self.maximum_delta = float(maximum_delta)
         self.maximum_palette_pull = float(maximum_palette_pull)
         self.patch_size = int(patch_size)
@@ -33,8 +37,9 @@ class PaletteResidualHead64(nn.Module):
             hidden_channels, projection_channels, 1
         )
         input_channels = projection_channels + 12
-        self.local = self._branch(input_channels, residual_channels, 1)
-        self.context = self._branch(input_channels, residual_channels, 2)
+        # The wider branch sees more context around each local edge.
+        self.local = residual_branch(input_channels, residual_channels, 1)
+        self.context = residual_branch(input_channels, residual_channels, 2)
         self.fusion = nn.Sequential(
             nn.Conv2d(
                 residual_channels * 2,
@@ -57,6 +62,7 @@ class PaletteResidualHead64(nn.Module):
         self.palette_pull_output = nn.Conv2d(
             residual_channels, 1, 1
         )
+        # Score the candidate only after both corrections are available.
         self.selector = nn.Sequential(
             nn.Conv2d(
                 residual_channels + 4,
@@ -79,48 +85,6 @@ class PaletteResidualHead64(nn.Module):
         nn.init.zeros_(self.difficulty_output.weight)
         nn.init.zeros_(self.difficulty_output.bias)
 
-    @staticmethod
-    def _branch(
-        input_channels: int, hidden_channels: int, dilation: int
-    ) -> nn.Sequential:
-        return nn.Sequential(
-            nn.Conv2d(
-                input_channels,
-                hidden_channels,
-                3,
-                padding=dilation,
-                dilation=dilation,
-            ),
-            nn.GroupNorm(1, hidden_channels),
-            nn.SiLU(),
-            nn.Conv2d(
-                hidden_channels,
-                hidden_channels,
-                3,
-                padding=dilation,
-                dilation=dilation,
-            ),
-            nn.GroupNorm(1, hidden_channels),
-            nn.SiLU(),
-        )
-
-    @staticmethod
-    def _edge(rgb: torch.Tensor) -> torch.Tensor:
-        normalized = rgb.float() / 255.0
-        horizontal = F.pad(
-            (normalized[:, :, :, 1:] - normalized[:, :, :, :-1])
-            .abs()
-            .mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (normalized[:, :, 1:, :] - normalized[:, :, :-1, :])
-            .abs()
-            .mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
-
     def forward(
         self,
         hidden: torch.Tensor,
@@ -128,26 +92,31 @@ class PaletteResidualHead64(nn.Module):
         selected32: torch.Tensor,
         alpha_coverage: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        # Align the smaller guide with the pixels being corrected.
         up32 = F.interpolate(
             selected32.float(), size=(64, 64), mode="nearest"
         )
+        # Include colour differences and edges from both resolutions.
         features = torch.cat(
             (
                 self.hidden_projection(hidden),
                 safe_rgb.float() / 127.5 - 1.0,
                 up32 / 127.5 - 1.0,
                 (safe_rgb.float() - up32) / 32.0,
-                self._edge(safe_rgb)[:, None],
-                self._edge(up32)[:, None],
+                colour_edges(safe_rgb)[:, None],
+                colour_edges(up32)[:, None],
                 alpha_coverage[:, None].float(),
             ),
             dim=1,
         )
+        # Mix local evidence with the wider neighbourhood before predicting RGB.
         fused = self.fusion(
             torch.cat((self.local(features), self.context(features)), dim=1)
         )
         delta = self.delta_output(fused).tanh() * self.maximum_delta
+        # Clip the first edit before applying the palette adjustment.
         raw = (safe_rgb.float() + delta).clamp(0.0, 255.0)
+        # Let the model decide how far to pull the corrected colour towards the palette.
         palette_pull_probability = self.palette_pull_output(fused).sigmoid()
         palette_shift = (up32 - raw).clamp(
             -self.maximum_palette_pull, self.maximum_palette_pull
@@ -155,6 +124,7 @@ class PaletteResidualHead64(nn.Module):
         candidate = (
             raw + palette_pull_probability * palette_shift
         ).clamp(0.0, 255.0)
+        # Give the selector both the proposal and the evidence behind it.
         selector_features = self.selector(
             torch.cat(
                 (
@@ -168,6 +138,7 @@ class PaletteResidualHead64(nn.Module):
                 dim=1,
             )
         )
+        # Pool the evidence for a single decision per patch.
         patch_features = F.avg_pool2d(
             selector_features, self.patch_size, self.patch_size
         )
@@ -265,20 +236,6 @@ class PaletteResidualRenderer64(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> PaletteResidualRenderer64:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.base_renderer.eval()
-        return self
-
-    def load_base_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.freeze_base()
-
     @staticmethod
     def _pixel_selection(
         selected_patch: torch.Tensor, size: int
@@ -289,17 +246,6 @@ class PaletteResidualRenderer64(nn.Module):
             mode="nearest",
         )[:, 0].bool()
 
-    def forward32(
-        self, reference: torch.Tensor
-    ) -> dict[str, torch.Tensor]:
-        with torch.no_grad():
-            return self.base_renderer.forward32(reference)
-
-    def decode32(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self.base_renderer.decode32(outputs)
-
     def forward(
         self,
         reference: torch.Tensor,
@@ -308,7 +254,9 @@ class PaletteResidualRenderer64(nn.Module):
     ) -> dict[str, torch.Tensor]:
         with torch.no_grad():
             base = self.base_renderer(reference)
+        # Keep the previous selection available as the fallback.
         safe = base["selected_rgb"].float()
+        # The correction changes colour while preserving the existing mask.
         alpha = base["alpha_coverage"].float()
         proposal = self.residual_head(
             base["hidden64"], safe, base["selected32"][:, :3], alpha
@@ -327,6 +275,7 @@ class PaletteResidualRenderer64(nn.Module):
             and self.noncircular_route_confidence_threshold is not None
         ):
             noncircular = base["noncircular_route"].bool()
+            # Choose the acceptance threshold separately for each silhouette.
             threshold = torch.where(
                 noncircular,
                 torch.full_like(
@@ -341,7 +290,9 @@ class PaletteResidualRenderer64(nn.Module):
                 ),
             )[:, None, None]
         selected_patch = edit_probability_patch >= threshold
+        # Expand the patch mask before choosing between the two renders.
         selected = self._pixel_selection(selected_patch, 64)
+        # Use the proposed RGB only where the patch gate opened.
         candidate = proposal["residual_candidate64_rgb"]
         selected_rgb = torch.where(selected[:, None], candidate, safe)
         edit_probability = F.interpolate(
@@ -349,6 +300,7 @@ class PaletteResidualRenderer64(nn.Module):
             size=(64, 64),
             mode="nearest",
         )[:, 0]
+        # Keep a probability-weighted blend alongside the discrete selection.
         soft = (
             safe * (1.0 - edit_probability[:, None])
             + candidate * edit_probability[:, None]
@@ -372,30 +324,3 @@ class PaletteResidualRenderer64(nn.Module):
         return self.base_renderer._decode_rgb(
             outputs["selected_rgb"], outputs["alpha_coverage"]
         )
-
-    def decode_safe64(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self.base_renderer._decode_rgb(
-            outputs["v1.10.1_safe64_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_candidate64(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self.base_renderer._decode_rgb(
-            outputs["residual_candidate64_rgb"],
-            outputs["alpha_coverage"],
-        )
-
-    @torch.inference_mode()
-    def predict(
-        self,
-        reference: torch.Tensor,
-        resolution: int = 64,
-    ) -> torch.Tensor:
-        if resolution == 32:
-            return self.base_renderer.predict(reference, resolution=32)
-        if resolution != 64:
-            raise ValueError("v1.11 supports only 32px and 64px output")
-        return self.decode64(self(reference))

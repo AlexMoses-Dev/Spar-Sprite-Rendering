@@ -1,5 +1,7 @@
 """v1.7 guarded image-specific palette projection."""
 
+# Palette colours come from the current image, so the choices vary by input.
+
 from __future__ import annotations
 
 import math
@@ -10,6 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .hybrid_frequency import HybridFrequencyRenderer64
+from .spatial import colour_edges
 
 
 class PaletteProjectionHead(nn.Module):
@@ -34,6 +37,7 @@ class PaletteProjectionHead(nn.Module):
             raise ValueError("patch_size must divide 64")
         self.palette_size = int(palette_size)
         self.patch_size = int(patch_size)
+        # Temperature sets how sharply the model favours nearby colours.
         self.colour_temperature = float(colour_temperature)
         self.attention_sigma = float(attention_sigma)
         self.kmeans_iterations = int(kmeans_iterations)
@@ -42,12 +46,14 @@ class PaletteProjectionHead(nn.Module):
             if edge_preserve_threshold is None
             else float(edge_preserve_threshold)
         )
+        # Compress the decoder features before predicting the palette weights.
         self.hidden_projection = nn.Conv2d(
             hidden_channels, projection_channels, 1
         )
         self.palette_attention = nn.Conv2d(
             hidden_channels, palette_size, 1
         )
+        # The assignment head sees both the base render and the proposed colours.
         self.assignment = nn.Sequential(
             nn.Conv2d(
                 projection_channels + 7,
@@ -69,6 +75,7 @@ class PaletteProjectionHead(nn.Module):
         self.assignment_output = nn.Conv2d(
             assignment_channels, palette_size, 1
         )
+        # Route whole patches after assigning individual pixels to colours.
         self.route_output = nn.Conv2d(assignment_channels, 2, 1)
         self.difficulty_output = nn.Conv2d(
             assignment_channels, 1, 1
@@ -86,6 +93,7 @@ class PaletteProjectionHead(nn.Module):
     def _attention_prior(
         self, height: int, width: int, device: torch.device
     ) -> torch.Tensor:
+        # Spread the initial slot centres across the image.
         rows = max(1, round(math.sqrt(self.palette_size / 2)))
         columns = math.ceil(self.palette_size / rows)
         centre_y = (
@@ -103,29 +111,14 @@ class PaletteProjectionHead(nn.Module):
         x = (
             torch.arange(width, device=device, dtype=torch.float32) + 0.5
         ) / width
+        # Compare each pixel position with every slot centre.
         grid_y, grid_x = torch.meshgrid(y, x, indexing="ij")
+        # Give each palette entry a preferred region of the image.
         distance = (
             (grid_y[None] - centres[:, 0, None, None]).square()
             + (grid_x[None] - centres[:, 1, None, None]).square()
         )
         return -distance / (2.0 * self.attention_sigma**2)
-
-    @staticmethod
-    def _edge(rgb: torch.Tensor) -> torch.Tensor:
-        normalized = rgb.float() / 255.0
-        horizontal = F.pad(
-            (normalized[:, :, :, 1:] - normalized[:, :, :, :-1])
-            .abs()
-            .mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (normalized[:, :, 1:, :] - normalized[:, :, :-1, :])
-            .abs()
-            .mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
 
     @torch.no_grad()
     def _refine_palette(
@@ -134,8 +127,10 @@ class PaletteProjectionHead(nn.Module):
         palette: torch.Tensor,
         visible: torch.Tensor,
     ) -> torch.Tensor:
+        # Only visible samples contribute to the colour averages.
         valid = visible.flatten(1)
         for _ in range(self.kmeans_iterations):
+            # Reassign pixels after each update to the palette centres.
             distance = torch.cdist(
                 pixels.transpose(1, 2), palette, p=2
             )
@@ -146,13 +141,16 @@ class PaletteProjectionHead(nn.Module):
             one_hot = F.one_hot(
                 assignment, num_classes=self.palette_size
             ).to(pixels.dtype)
+            # Remove masked pixels even if argmin assigned them to a slot.
             one_hot = one_hot * valid[:, :, None]
             count = one_hot.sum(dim=1)
+            # Sum the assigned colours without building a separate image per slot.
             updated = torch.einsum(
                 "bnk,bnc->bkc",
                 one_hot,
                 pixels.transpose(1, 2),
             ) / count[:, :, None].clamp_min(1.0)
+            # An empty cluster keeps its previous colour.
             palette = torch.where(
                 (count > 0)[:, :, None], updated, palette
             )
@@ -166,33 +164,39 @@ class PaletteProjectionHead(nn.Module):
     ) -> dict[str, torch.Tensor]:
         batch, _, height, width = base_rgb.shape
         attention_logits = self.palette_attention(hidden)
+        # Add a spatial bias before normalizing each slot's attention.
         attention_logits = attention_logits + self._attention_prior(
             height, width, base_rgb.device
         )[None]
         visible = alpha_coverage[:, None] >= 0.5
+        # Suppress transparent pixels before the softmax mixes their colours.
         attention_logits = attention_logits.masked_fill(
             ~visible, -1.0e4
         )
         attention = attention_logits.flatten(2).softmax(dim=-1)
         normalized_base = base_rgb.float() / 127.5 - 1.0
+        # Pool the base colours using the attention weights for each entry.
         palette = torch.einsum(
             "bkn,bcn->bkc",
             attention,
             normalized_base.flatten(2),
         )
+        # Use the attention estimate as the starting point for clustering.
         palette = self._refine_palette(
             normalized_base.flatten(2),
             palette,
             visible[:, 0],
         )
+        # Compare the proposed palette with the colours already in the image.
         colour_distance = (
             normalized_base[:, None] - palette[:, :, :, None, None]
         ).square().mean(dim=2)
+        # Pass the colour distances to the network alongside the visual features.
         features = torch.cat(
             (
                 self.hidden_projection(hidden),
                 normalized_base,
-                self._edge(base_rgb)[:, None],
+                colour_edges(base_rgb)[:, None],
                 alpha_coverage[:, None],
                 torch.zeros(
                     batch,
@@ -206,20 +210,24 @@ class PaletteProjectionHead(nn.Module):
             dim=1,
         )
         assignment_features = self.assignment(features)
+        # Adjust the learned assignment scores by the colour mismatch.
         assignment_logits = (
             -colour_distance / max(self.colour_temperature**2, 1.0e-6)
             + self.assignment_output(assignment_features)
         )
         assignment_probability = assignment_logits.softmax(dim=1)
+        # Choose one palette entry per pixel for the discrete output.
         hard_index = assignment_probability.argmax(dim=1)
         hard = F.one_hot(
             hard_index, num_classes=self.palette_size
         ).permute(0, 3, 1, 2).to(assignment_probability.dtype)
+        # Use the hard choice in the image and the soft scores for gradients.
         straight_through = (
             hard
             + assignment_probability
             - assignment_probability.detach()
         )
+        # Convert slot assignments back to RGB on the original grid.
         hard_palette_rgb = (
             torch.einsum(
                 "bkhw,bkc->bchw", straight_through, palette
@@ -228,13 +236,15 @@ class PaletteProjectionHead(nn.Module):
         ) * 127.5
         palette_rgb = hard_palette_rgb
         if self.edge_preserve_threshold is not None:
+            # Preserve high-contrast edges where a palette swap could erase detail.
             preserve = (
-                self._edge(base_rgb)
+                colour_edges(base_rgb)
                 >= self.edge_preserve_threshold
             )
             palette_rgb = torch.where(
                 preserve[:, None], base_rgb, palette_rgb
             )
+        # Pool the assignment features before making the patch decision.
         patch_features = F.avg_pool2d(
             assignment_features, self.patch_size, self.patch_size
         )
@@ -280,6 +290,7 @@ class PaletteProjectionRenderer64(nn.Module):
         self.base_renderer = HybridFrequencyRenderer64.from_config(
             base_renderer_config
         )
+        # Read the input width from the compact renderer under the earlier stages.
         base = base_renderer_config["base_renderer"]
         compact = base["base_renderer"]
         hidden_channels = int(
@@ -357,22 +368,6 @@ class PaletteProjectionRenderer64(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> PaletteProjectionRenderer64:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        if self.freeze_base_renderer:
-            self.base_renderer.eval()
-        return self
-
-    def load_base_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        if self.freeze_base_renderer:
-            self.freeze_base()
-
     def forward(
         self,
         reference: torch.Tensor,
@@ -389,6 +384,7 @@ class PaletteProjectionRenderer64(nn.Module):
             base = self.base_renderer(
                 reference, condition32=condition32
             )
+        # Build the palette from the current image and the base prediction.
         palette = self.palette_head(
             base["hidden64"],
             base["selected_rgb"],
@@ -403,6 +399,7 @@ class PaletteProjectionRenderer64(nn.Module):
         if route_threshold is None:
             threshold = self.route_threshold
             if self.noncircular_route_threshold is not None:
+                # The silhouette can select a different edit cutoff for each image.
                 route = base["noncircular_route"]
                 threshold = torch.where(
                     route,
@@ -424,7 +421,9 @@ class PaletteProjectionRenderer64(nn.Module):
                 device=probability.device,
                 dtype=probability.dtype,
             ).reshape(-1, 1, 1)
+        # Keep uncertain patches on the original route.
         selected_patch = probability >= threshold
+        # Carry the patch choice over to the full output grid.
         selected_mask = F.interpolate(
             selected_patch[:, None].float(),
             size=(64, 64),
@@ -449,6 +448,7 @@ class PaletteProjectionRenderer64(nn.Module):
     def _decode_rgb(
         rgb: torch.Tensor, alpha_coverage: torch.Tensor
     ) -> torch.Tensor:
+        # Binarize coverage before exporting the chosen colours.
         alpha = (alpha_coverage >= 0.5).long()
         rgb = rgb.round().clamp(0, 255).long() * alpha[:, None]
         return torch.cat((rgb, alpha[:, None]), dim=1)
@@ -458,20 +458,6 @@ class PaletteProjectionRenderer64(nn.Module):
     ) -> torch.Tensor:
         return self._decode_rgb(
             outputs["selected_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_base(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["v1.6_safe_rgb"], outputs["alpha_coverage"]
-        )
-
-    def decode_palette(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["palette_rgb"], outputs["alpha_coverage"]
         )
 
     @torch.inference_mode()

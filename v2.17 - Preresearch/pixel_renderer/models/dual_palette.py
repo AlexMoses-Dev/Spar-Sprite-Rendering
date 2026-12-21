@@ -1,5 +1,7 @@
 """v1.7.1 dual-resolution guarded palette renderer."""
 
+# Palette handling has separate paths for the two native output sizes.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -12,6 +14,7 @@ from .palette_projection import (
     PaletteProjectionHead,
     PaletteProjectionRenderer64,
 )
+from .spatial import colour_edges
 
 
 class DualPaletteRenderer64(nn.Module):
@@ -39,6 +42,7 @@ class DualPaletteRenderer64(nn.Module):
         self.base_renderer = PaletteProjectionRenderer64.from_config(
             base_renderer_config
         )
+        # Gather 32 px features before projecting onto the palette.
         self.features32 = nn.Sequential(
             nn.Conv2d(5, feature_channels32, 3, padding=1),
             nn.GroupNorm(1, feature_channels32),
@@ -133,25 +137,10 @@ class DualPaletteRenderer64(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> DualPaletteRenderer64:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        if self.freeze_base_renderer:
-            self.base_renderer.eval()
-        return self
-
-    def load_base_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        if self.freeze_base_renderer:
-            self.freeze_base()
-
     def _noncircular_route(
         self, reference: torch.Tensor
     ) -> torch.Tensor:
+        # Follow the nested renderers back to the silhouette classifier.
         compact = (
             self.base_renderer.base_renderer.base_renderer.base_renderer
         )
@@ -180,6 +169,7 @@ class DualPaletteRenderer64(nn.Module):
             )
             + 1.0
         ) * 127.5
+        # Average alpha over the same footprint as RGB.
         if reference.shape[1] < 4:
             alpha = torch.ones(
                 reference.shape[0],
@@ -208,21 +198,25 @@ class DualPaletteRenderer64(nn.Module):
             )
             area_rgb, area_alpha = self._area32(reference)
             noncircular = self._noncircular_route(reference)
+        # The model and the area sample each supply a colour and a silhouette.
         model_rgb = model32[:, :3].float()
         model_alpha = model32[:, 3].float()
         use_area = noncircular & self.noncircular_area32
+        # Choose the starting colours before the palette head proposes edits.
         base_rgb = torch.where(
             use_area[:, None, None, None],
             area_rgb,
             model_rgb,
         )
+        # Keep the mask paired with the chosen starting image.
         alpha = torch.where(
             use_area[:, None, None],
             area_alpha,
             model_alpha,
         )
         normalized = base_rgb / 127.5 - 1.0
-        edge = PaletteProjectionHead._edge(base_rgb)
+        # Give the palette head an explicit edge map.
+        edge = colour_edges(base_rgb)
         hidden = self.features32(
             torch.cat(
                 (normalized, alpha[:, None], edge[:, None]),
@@ -239,6 +233,7 @@ class DualPaletteRenderer64(nn.Module):
         if route_threshold is None:
             threshold = self.route_threshold32
             if self.noncircular_route_threshold32 is not None:
+                # Irregular silhouettes can use a different edit threshold.
                 route = self._noncircular_route(reference)
                 threshold = torch.where(
                     route,
@@ -260,7 +255,9 @@ class DualPaletteRenderer64(nn.Module):
                 device=probability.device,
                 dtype=probability.dtype,
             ).reshape(-1, 1, 1)
+        # Choose whether to edit before expanding to individual pixels.
         edit_patch = probability >= threshold
+        # Apply each patch decision across its full footprint.
         edit_mask = F.interpolate(
             edit_patch[:, None].float(),
             size=(32, 32),
@@ -289,6 +286,7 @@ class DualPaletteRenderer64(nn.Module):
     def _decode_rgb(
         rgb: torch.Tensor, alpha_coverage: torch.Tensor
     ) -> torch.Tensor:
+        # Clear hidden colour after turning coverage into binary alpha.
         alpha = (alpha_coverage >= 0.5).long()
         rgb = rgb.round().clamp(0, 255).long() * alpha[:, None]
         return torch.cat((rgb, alpha[:, None]), dim=1)
@@ -300,18 +298,12 @@ class DualPaletteRenderer64(nn.Module):
             outputs["selected_rgb"], outputs["alpha_coverage"]
         )
 
-    def decode_palette32(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self._decode_rgb(
-            outputs["palette_rgb"], outputs["alpha_coverage"]
-        )
-
     def forward(
         self,
         reference: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         outputs32 = self.forward32(reference)
+        # Pass the final 32 px choices along as the guide for 64 px.
         condition32 = self.decode32(outputs32)
         context = (
             torch.no_grad()
@@ -322,6 +314,7 @@ class DualPaletteRenderer64(nn.Module):
             outputs64 = self.base_renderer(
                 reference, condition32=condition32
             )
+        # Keep the 32 px diagnostics alongside the larger output.
         return {
             **outputs64,
             **{
@@ -335,17 +328,3 @@ class DualPaletteRenderer64(nn.Module):
         self, outputs: Mapping[str, torch.Tensor]
     ) -> torch.Tensor:
         return self.base_renderer.decode64(outputs)
-
-    @torch.inference_mode()
-    def predict(
-        self,
-        reference: torch.Tensor,
-        resolution: int = 64,
-    ) -> torch.Tensor:
-        if resolution == 32:
-            return self.decode32(self.forward32(reference))
-        if resolution != 64:
-            raise ValueError(
-                "v1.7.1 supports only 32px and 64px output"
-            )
-        return self.decode64(self(reference))

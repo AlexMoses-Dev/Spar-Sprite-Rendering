@@ -1,5 +1,7 @@
 """One-pass learned baseline for native 32x32 output."""
 
+# The cascade builds on this model's native 32 px prediction.
+
 from __future__ import annotations
 
 import copy
@@ -47,23 +49,11 @@ class DeterministicRenderer32(nn.Module):
         robust_structure_blend: float = 1.0,
         structure_grid_mae_threshold: float = 0.025,
         structure_high_frequency_threshold: float = 0.009,
-        bounded_feature_warp: bool = False,
-        warp_blocks: int = 2,
-        warp_max_pixels: float = 3.0,
-        warp_edit_threshold: float = 0.5,
         continuous_colour_refine: bool = False,
         refine_blocks: int = 2,
         refine_max_delta: float = 64.0,
         refine_edit_threshold: float = 0.5,
         refine_scale: float = 1.0,
-        global_palette_refine: bool = False,
-        global_palette_channels: int = 32,
-        global_context_channels: int = 48,
-        global_refine_blocks: int = 2,
-        global_refine_max_delta: float = 64.0,
-        global_refine_scale: float = 1.0,
-        global_refine_edit_threshold: float = 0.0,
-        global_palette_temperature: float = 1.0,
         semantic_region_refine: bool = False,
         semantic_context_channels: int = 48,
         semantic_refine_blocks: int = 3,
@@ -82,10 +72,12 @@ class DeterministicRenderer32(nn.Module):
             raise ValueError(
                 "guide_method must be 'none', 'nearest', 'area', or 'bilinear'"
             )
+        # The encoder feeds both the 32 px decoder and the larger stages.
         self.encoder = DetailEncoder(encoder_channels, downsample)
         self.pyramid = FeaturePyramid(
             {"d32": self.encoder.output_channels["d32"]}, hidden_channels
         )
+        # One learned vector per grid cell gives the decoder a sense of position.
         self.position = nn.Parameter(torch.empty(1, hidden_channels, 32, 32))
         nn.init.normal_(self.position, std=0.02)
         self.decoder = nn.Sequential(
@@ -97,12 +89,14 @@ class DeterministicRenderer32(nn.Module):
             relative_colour=relative_colour,
             sparse_correction=sparse_correction,
         )
+        # The guide supplies a starting colour and biases the channel predictions.
         self.guide_method = guide_method
         self.guide_strength = guide_strength
         self.relative_colour = relative_colour
         self.identity_bias = identity_bias
         self.sparse_correction = sparse_correction
         self.reference_alpha = reference_alpha
+        # Colour and opacity can pass their edit thresholds independently.
         self.rgb_edit_threshold = rgb_edit_threshold
         self.alpha_edit_threshold = alpha_edit_threshold
         self.teacher_forcing = teacher_forcing
@@ -112,34 +106,25 @@ class DeterministicRenderer32(nn.Module):
         self.rgb_source_edit_threshold = rgb_source_edit_threshold
         self.robust_palette_selection = robust_palette_selection
         self.robust_rgb_source_edit_threshold = robust_rgb_source_edit_threshold
+        # Grid tolerance controls when to switch to the second palette selector.
         self.robust_grid_tolerance = robust_grid_tolerance
         self.robust_structure = robust_structure
         self.robust_structure_identity_bias = robust_structure_identity_bias
         if not 0.0 <= robust_structure_blend <= 1.0:
             raise ValueError("robust_structure_blend must lie in [0,1]")
         self.robust_structure_blend = robust_structure_blend
+        # The structure route checks both grid alignment and fine detail.
         self.structure_grid_mae_threshold = structure_grid_mae_threshold
         self.structure_high_frequency_threshold = (
             structure_high_frequency_threshold
         )
-        self.bounded_feature_warp = bounded_feature_warp
-        self.warp_max_pixels = warp_max_pixels
-        self.warp_edit_threshold = warp_edit_threshold
         self.continuous_colour_refine = continuous_colour_refine
         self.refine_max_delta = refine_max_delta
         self.refine_edit_threshold = refine_edit_threshold
         if not 0.0 <= refine_scale <= 2.0:
             raise ValueError("refine_scale must lie in [0,2]")
         self.refine_scale = refine_scale
-        self.global_palette_refine = global_palette_refine
-        self.global_refine_max_delta = global_refine_max_delta
-        if not 0.0 <= global_refine_scale <= 2.0:
-            raise ValueError("global_refine_scale must lie in [0,2]")
-        self.global_refine_scale = global_refine_scale
-        self.global_refine_edit_threshold = global_refine_edit_threshold
-        if global_palette_temperature <= 0:
-            raise ValueError("global_palette_temperature must be positive")
-        self.global_palette_temperature = global_palette_temperature
+        # Region refinement gets a separate limit on the size of its colour changes.
         self.semantic_region_refine = semantic_region_refine
         self.semantic_refine_max_delta = semantic_refine_max_delta
         if not 0.0 <= semantic_refine_scale <= 2.0:
@@ -151,6 +136,7 @@ class DeterministicRenderer32(nn.Module):
         if not 0.0 <= noncircular_bbox_threshold <= 1.0:
             raise ValueError("noncircular_bbox_threshold must lie in [0,1]")
         self.noncircular_bbox_threshold = noncircular_bbox_threshold
+        # The margin leaves ambiguous edge pixels to the learned alpha head.
         self.routed_alpha_coverage = routed_alpha_coverage
         if not 0.0 <= alpha_coverage_threshold <= 1.0:
             raise ValueError("alpha_coverage_threshold must lie in [0,1]")
@@ -158,6 +144,7 @@ class DeterministicRenderer32(nn.Module):
         if not 0.0 <= alpha_coverage_residual_margin <= 0.5:
             raise ValueError("alpha_coverage_residual_margin must lie in [0,0.5]")
         self.alpha_coverage_residual_margin = alpha_coverage_residual_margin
+        # Project the guide into the same channel space as the decoder.
         self.guide_projection = (
             nn.Conv2d(6, hidden_channels, 1) if sparse_correction else None
         )
@@ -169,11 +156,13 @@ class DeterministicRenderer32(nn.Module):
             if local_palette_selection
             else None
         )
+        # The flat selector scores all colour sources in one pass.
         self.rgb_source_logits = (
             nn.Conv2d(hidden_channels, 18, 1)
             if local_palette_selection and not hierarchical_palette_selection
             else None
         )
+        # The hierarchical selector first asks whether to edit, then picks a source.
         self.rgb_source_edit_logits = (
             nn.Conv2d(hidden_channels, 2, 1)
             if hierarchical_palette_selection
@@ -184,6 +173,7 @@ class DeterministicRenderer32(nn.Module):
             if hierarchical_palette_selection
             else None
         )
+        # Keep a second set of weights for references that don't fit the coarse grid.
         self.robust_local_palette_projection = (
             nn.Conv2d(64, hidden_channels, 1)
             if robust_palette_selection
@@ -199,6 +189,7 @@ class DeterministicRenderer32(nn.Module):
             if robust_palette_selection
             else None
         )
+        # The structure path processes a neighbourhood before predicting each pixel.
         self.robust_structure_input = (
             nn.Conv2d(hidden_channels + 5, robust_structure_channels, 1)
             if robust_structure
@@ -216,6 +207,7 @@ class DeterministicRenderer32(nn.Module):
             if robust_structure
             else None
         )
+        # Project back to the decoder width so the features can be added together.
         self.robust_structure_output = (
             nn.Conv2d(robust_structure_channels, hidden_channels, 1)
             if robust_structure
@@ -231,28 +223,7 @@ class DeterministicRenderer32(nn.Module):
             if robust_structure
             else None
         )
-        self.robust_warp_spatial = (
-            nn.Sequential(
-                *[
-                    ResidualBlock(
-                        robust_structure_channels, robust_structure_channels
-                    )
-                    for _ in range(warp_blocks)
-                ]
-            )
-            if bounded_feature_warp
-            else None
-        )
-        self.robust_warp_flow = (
-            nn.Conv2d(robust_structure_channels, 2, 3, padding=1)
-            if bounded_feature_warp
-            else None
-        )
-        self.robust_warp_rgb_edit = (
-            nn.Conv2d(robust_structure_channels, 2, 1)
-            if bounded_feature_warp
-            else None
-        )
+        # The colour pass starts from the structure head's prediction.
         self.robust_refine_input = (
             nn.Conv2d(robust_structure_channels + 6, robust_structure_channels, 1)
             if continuous_colour_refine
@@ -270,6 +241,7 @@ class DeterministicRenderer32(nn.Module):
             if continuous_colour_refine
             else None
         )
+        # One head proposes a signed correction. The other decides where to use it.
         self.robust_refine_delta = (
             nn.Conv2d(robust_structure_channels, 3, 3, padding=1)
             if continuous_colour_refine
@@ -280,57 +252,12 @@ class DeterministicRenderer32(nn.Module):
             if continuous_colour_refine
             else None
         )
-        self.global_palette_query = (
-            nn.Conv2d(robust_structure_channels, global_palette_channels, 1)
-            if global_palette_refine
-            else None
-        )
-        self.global_palette_key = (
-            nn.Conv2d(robust_structure_channels, global_palette_channels, 1)
-            if global_palette_refine
-            else None
-        )
-        self.global_palette_value = (
-            nn.Conv2d(robust_structure_channels, global_context_channels, 1)
-            if global_palette_refine
-            else None
-        )
-        self.global_refine_input = (
-            nn.Conv2d(
-                robust_structure_channels + global_context_channels + 9,
-                robust_structure_channels,
-                1,
-            )
-            if global_palette_refine
-            else None
-        )
-        self.global_refine_spatial = (
-            nn.Sequential(
-                *[
-                    ResidualBlock(
-                        robust_structure_channels, robust_structure_channels
-                    )
-                    for _ in range(global_refine_blocks)
-                ]
-            )
-            if global_palette_refine
-            else None
-        )
-        self.global_refine_delta = (
-            nn.Conv2d(robust_structure_channels, 3, 3, padding=1)
-            if global_palette_refine
-            else None
-        )
-        self.global_refine_rgb_edit = (
-            nn.Conv2d(robust_structure_channels, 2, 1)
-            if global_palette_refine
-            else None
-        )
         self.semantic_refine_input = (
             nn.Conv2d(robust_structure_channels + 6, robust_structure_channels, 1)
             if semantic_region_refine
             else None
         )
+        # Each context block sees the sprite at a different scale.
         self.semantic_context = (
             nn.ModuleList(
                 [
@@ -353,6 +280,7 @@ class DeterministicRenderer32(nn.Module):
             if semantic_region_refine
             else None
         )
+        # Fuse the local features with all three views of the surrounding region.
         self.semantic_fusion = (
             nn.Conv2d(
                 robust_structure_channels + 3 * semantic_context_channels,
@@ -375,6 +303,7 @@ class DeterministicRenderer32(nn.Module):
             if semantic_region_refine
             else None
         )
+        # Keep the size of a region edit separate from its probability.
         self.semantic_refine_delta = (
             nn.Conv2d(robust_structure_channels, 3, 3, padding=1)
             if semantic_region_refine
@@ -385,6 +314,7 @@ class DeterministicRenderer32(nn.Module):
             if semantic_region_refine
             else None
         )
+        # Start the extra projections at zero so they initially leave the base alone.
         if self.local_palette_projection is not None:
             nn.init.zeros_(self.local_palette_projection.weight)
             nn.init.zeros_(self.local_palette_projection.bias)
@@ -392,6 +322,7 @@ class DeterministicRenderer32(nn.Module):
             nn.init.zeros_(self.rgb_source_logits.weight)
             with torch.no_grad():
                 self.rgb_source_logits.bias.fill_(-2.0)
+                # Give the base candidate a head start over the alternatives.
                 self.rgb_source_logits.bias[0] = 2.0
         if self.rgb_source_edit_logits is not None:
             nn.init.zeros_(self.rgb_source_edit_logits.weight)
@@ -412,16 +343,10 @@ class DeterministicRenderer32(nn.Module):
         if self.robust_rgb_source_choice_logits is not None:
             nn.init.zeros_(self.robust_rgb_source_choice_logits.weight)
             nn.init.zeros_(self.robust_rgb_source_choice_logits.bias)
+        # Start with the decoder's features before learning a structure correction.
         if self.robust_structure_output is not None:
             nn.init.zeros_(self.robust_structure_output.weight)
             nn.init.zeros_(self.robust_structure_output.bias)
-        if self.robust_warp_flow is not None:
-            nn.init.zeros_(self.robust_warp_flow.weight)
-            nn.init.zeros_(self.robust_warp_flow.bias)
-        if self.robust_warp_rgb_edit is not None:
-            nn.init.zeros_(self.robust_warp_rgb_edit.weight)
-            with torch.no_grad():
-                self.robust_warp_rgb_edit.bias.copy_(torch.tensor([2.0, -2.0]))
         if self.robust_refine_delta is not None:
             nn.init.zeros_(self.robust_refine_delta.weight)
             nn.init.zeros_(self.robust_refine_delta.bias)
@@ -429,13 +354,6 @@ class DeterministicRenderer32(nn.Module):
             nn.init.zeros_(self.robust_refine_rgb_edit.weight)
             with torch.no_grad():
                 self.robust_refine_rgb_edit.bias.copy_(torch.tensor([2.0, -2.0]))
-        if self.global_refine_delta is not None:
-            nn.init.zeros_(self.global_refine_delta.weight)
-            nn.init.zeros_(self.global_refine_delta.bias)
-        if self.global_refine_rgb_edit is not None:
-            nn.init.zeros_(self.global_refine_rgb_edit.weight)
-            with torch.no_grad():
-                self.global_refine_rgb_edit.bias.copy_(torch.tensor([2.0, -2.0]))
         if self.semantic_refine_delta is not None:
             nn.init.zeros_(self.semantic_refine_delta.weight)
             nn.init.zeros_(self.semantic_refine_delta.bias)
@@ -445,6 +363,7 @@ class DeterministicRenderer32(nn.Module):
                 self.semantic_refine_rgb_edit.bias.copy_(
                     torch.tensor([2.0, -2.0])
                 )
+        # Irregular silhouettes have their own alpha and region heads.
         if noncircular_expert:
             if (
                 not sparse_correction
@@ -456,6 +375,7 @@ class DeterministicRenderer32(nn.Module):
                 raise ValueError(
                     "noncircular_expert requires sparse, structure, and semantic branches"
                 )
+            # Give the specialist independent weights with the same layout as the base.
             self.noncircular_alpha_logits = copy.deepcopy(
                 self.pixel_head.alpha_logits
             )
@@ -483,6 +403,7 @@ class DeterministicRenderer32(nn.Module):
             self.noncircular_semantic_refine_rgb_edit = copy.deepcopy(
                 self.semantic_refine_rgb_edit
             )
+            # The centre of an even grid falls between the four middle pixels.
             y, x = torch.meshgrid(
                 torch.arange(32, dtype=torch.float32, device="cpu"),
                 torch.arange(32, dtype=torch.float32, device="cpu"),
@@ -493,6 +414,7 @@ class DeterministicRenderer32(nn.Module):
                 "noncircular_circle_template", circle, persistent=True
             )
         else:
+            # Keep the same attribute names when the specialist is disabled.
             self.noncircular_alpha_logits = None
             self.noncircular_alpha_edit_logits = None
             self.noncircular_structure_alpha_logits = None
@@ -507,6 +429,7 @@ class DeterministicRenderer32(nn.Module):
                 torch.empty(0, dtype=torch.bool, device="cpu"),
                 persistent=False,
             )
+        # Check the inputs each optional path expects from the preceding stage.
         if relative_colour and guide_method == "none":
             raise ValueError("relative_colour requires a colour guide")
         if sparse_correction and not reference_alpha:
@@ -519,17 +442,9 @@ class DeterministicRenderer32(nn.Module):
             raise ValueError(
                 "robust_palette_selection requires hierarchical_palette_selection"
             )
-        if bounded_feature_warp and not robust_structure:
-            raise ValueError(
-                "bounded_feature_warp requires robust_structure"
-            )
         if continuous_colour_refine and not robust_structure:
             raise ValueError(
                 "continuous_colour_refine requires robust_structure"
-            )
-        if global_palette_refine and not continuous_colour_refine:
-            raise ValueError(
-                "global_palette_refine requires continuous_colour_refine"
             )
         if semantic_region_refine and not continuous_colour_refine:
             raise ValueError(
@@ -542,6 +457,7 @@ class DeterministicRenderer32(nn.Module):
 
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> DeterministicRenderer32:
+        # Older checkpoints can omit settings for heads they never used.
         return cls(
             encoder_channels=tuple(config.get("encoder_channels", (32, 64, 96, 160, 256))),
             hidden_channels=int(config.get("hidden_channels", 384)),
@@ -557,6 +473,7 @@ class DeterministicRenderer32(nn.Module):
             rgb_edit_threshold=float(config.get("rgb_edit_threshold", 0.5)),
             alpha_edit_threshold=float(config.get("alpha_edit_threshold", 0.5)),
             teacher_forcing=bool(config.get("teacher_forcing", True)),
+            # Palette settings control where replacement colours can come from.
             local_palette_selection=bool(
                 config.get("local_palette_selection", False)
             ),
@@ -576,6 +493,7 @@ class DeterministicRenderer32(nn.Module):
             robust_grid_tolerance=float(
                 config.get("robust_grid_tolerance", 1e-6)
             ),
+            # The structure head has its own width, depth and routing thresholds.
             robust_structure=bool(config.get("robust_structure", False)),
             robust_structure_channels=int(
                 config.get("robust_structure_channels", 96)
@@ -595,14 +513,7 @@ class DeterministicRenderer32(nn.Module):
             structure_high_frequency_threshold=float(
                 config.get("structure_high_frequency_threshold", 0.009)
             ),
-            bounded_feature_warp=bool(
-                config.get("bounded_feature_warp", False)
-            ),
-            warp_blocks=int(config.get("warp_blocks", 2)),
-            warp_max_pixels=float(config.get("warp_max_pixels", 3.0)),
-            warp_edit_threshold=float(
-                config.get("warp_edit_threshold", 0.5)
-            ),
+            # The colour pass limits both the size and frequency of edits.
             continuous_colour_refine=bool(
                 config.get("continuous_colour_refine", False)
             ),
@@ -612,30 +523,6 @@ class DeterministicRenderer32(nn.Module):
                 config.get("refine_edit_threshold", 0.5)
             ),
             refine_scale=float(config.get("refine_scale", 1.0)),
-            global_palette_refine=bool(
-                config.get("global_palette_refine", False)
-            ),
-            global_palette_channels=int(
-                config.get("global_palette_channels", 32)
-            ),
-            global_context_channels=int(
-                config.get("global_context_channels", 48)
-            ),
-            global_refine_blocks=int(
-                config.get("global_refine_blocks", 2)
-            ),
-            global_refine_max_delta=float(
-                config.get("global_refine_max_delta", 64.0)
-            ),
-            global_refine_scale=float(
-                config.get("global_refine_scale", 1.0)
-            ),
-            global_refine_edit_threshold=float(
-                config.get("global_refine_edit_threshold", 0.0)
-            ),
-            global_palette_temperature=float(
-                config.get("global_palette_temperature", 1.0)
-            ),
             semantic_region_refine=bool(
                 config.get("semantic_region_refine", False)
             ),
@@ -654,6 +541,7 @@ class DeterministicRenderer32(nn.Module):
             semantic_refine_edit_threshold=float(
                 config.get("semantic_refine_edit_threshold", 0.0)
             ),
+            # These settings control when irregular silhouettes get their own path.
             noncircular_expert=bool(
                 config.get("noncircular_expert", False)
             ),
@@ -674,38 +562,8 @@ class DeterministicRenderer32(nn.Module):
             ),
         )
 
-    def initialize_robust_selector_from_base(self) -> None:
-        """Start the robustness selector as an exact copy of the clean selector."""
-        if (
-            self.robust_local_palette_projection is None
-            or self.robust_rgb_source_edit_logits is None
-            or self.robust_rgb_source_choice_logits is None
-            or self.local_palette_projection is None
-            or self.rgb_source_edit_logits is None
-            or self.rgb_source_choice_logits is None
-        ):
-            raise ValueError("both robust and hierarchical selectors are required")
-        self.robust_local_palette_projection.load_state_dict(
-            self.local_palette_projection.state_dict()
-        )
-        self.robust_rgb_source_edit_logits.load_state_dict(
-            self.rgb_source_edit_logits.state_dict()
-        )
-        self.robust_rgb_source_choice_logits.load_state_dict(
-            self.rgb_source_choice_logits.state_dict()
-        )
-
-    def initialize_robust_structure_from_base(self) -> None:
-        """Initialize the direct structure head from the frozen v0.5 RGB head."""
-        if self.robust_structure_head is None:
-            raise ValueError("robust_structure must be enabled")
-        destination = self.robust_structure_head.state_dict()
-        source = self.pixel_head.state_dict()
-        self.robust_structure_head.load_state_dict(
-            {name: source[name] for name in destination}
-        )
-
     def encode_reference(self, reference: torch.Tensor) -> dict[str, torch.Tensor]:
+        # Only the 32 px feature map is needed for a standalone render.
         return self.pyramid({"d32": self.encoder(reference[:, :3])["d32"]})
 
     def forward(
@@ -716,12 +574,15 @@ class DeterministicRenderer32(nn.Module):
         encoded_f32: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         guide_rgb = self._colour_guide(reference)
+        # Keep both a hard silhouette and the fraction of each cell covered.
         guide_alpha, alpha_coverage = self._alpha_guides(reference)
+        # The 64 px renderer can pass in features from its own encoder run.
         features = (
             self.encode_reference(reference)["f32"]
             if encoded_f32 is None
             else encoded_f32
         )
+        # Add the position signal once, before the residual blocks.
         hidden = self.decoder(features + self.position)
         gate_hidden = None
         if self.guide_projection is not None:
@@ -729,6 +590,7 @@ class DeterministicRenderer32(nn.Module):
                 raise ValueError(
                     "sparse correction requires a four-channel reference and guides"
                 )
+            # Give the network the source colours and opacity alongside learned features.
             guide_features = torch.cat(
                 (
                     guide_rgb.float() / 127.5 - 1.0,
@@ -738,6 +600,7 @@ class DeterministicRenderer32(nn.Module):
                 ),
                 dim=1,
             )
+            # The edit gate sees the guide directly alongside the decoded features.
             gate_hidden = hidden + self.guide_projection(guide_features)
         outputs = self.pixel_head(
             hidden,
@@ -748,6 +611,7 @@ class DeterministicRenderer32(nn.Module):
             guide_strength=self.guide_strength,
             identity_bias=self.identity_bias,
         )
+        # Compute both silhouette predictions now and choose between them in decode.
         if self.noncircular_expert:
             assert self.noncircular_alpha_logits is not None
             assert self.noncircular_alpha_edit_logits is not None
@@ -757,6 +621,7 @@ class DeterministicRenderer32(nn.Module):
             outputs["noncircular_alpha_edit"] = (
                 self.noncircular_alpha_edit_logits(gate_hidden)
             )
+            # One routing decision covers the whole sprite.
             outputs["noncircular_route"] = self._noncircular_route(reference)
         if alpha_coverage is not None:
             # Preserve the continuous guide for v0.9.1 decoding and future
@@ -772,7 +637,9 @@ class DeterministicRenderer32(nn.Module):
                 or alpha_coverage is None
             ):
                 raise ValueError("robust structure modules require RGBA guides")
+            # Area sampling gives the structure head a second view of thin details.
             area_rgb = self._resized_colour_guide(reference, "area")
+            # The structure head gets its own set of guides.
             structure_guides = torch.cat(
                 (
                     area_rgb.float() / 127.5 - 1.0,
@@ -787,6 +654,7 @@ class DeterministicRenderer32(nn.Module):
             structure_features = self.robust_structure_spatial(
                 structure_features
             )
+            # Add the spatial correction to the original decoder features.
             structure_hidden = hidden + self.robust_structure_output(
                 structure_features
             )
@@ -798,6 +666,7 @@ class DeterministicRenderer32(nn.Module):
                 guide_strength=0.0,
                 identity_bias=self.robust_structure_identity_bias,
             )
+            # Keep the two sets of channel scores separate until routing.
             for name in ("red", "green", "blue", "alpha"):
                 outputs[f"structure_{name}"] = structure_outputs[name]
             if self.noncircular_expert:
@@ -808,6 +677,7 @@ class DeterministicRenderer32(nn.Module):
             outputs["structure_guide_rgb"] = area_rgb
             structure_route = self._structure_route(reference)
             outputs["structure_route"] = structure_route
+            # Turn each channel's winning bin into an integer colour.
             structure_rgb = torch.stack(
                 [
                     structure_outputs["red"].argmax(dim=1),
@@ -816,6 +686,7 @@ class DeterministicRenderer32(nn.Module):
                 ],
                 dim=1,
             )
+            # Blend with the area guide before passing colours to the next head.
             outputs["structure_rgb_candidate"] = self._blend_structure_rgb(
                 structure_rgb, area_rgb
             )
@@ -827,6 +698,7 @@ class DeterministicRenderer32(nn.Module):
                     or self.robust_refine_rgb_edit is None
                 ):
                     raise ValueError("continuous refinement modules are unavailable")
+                # Condition the colour correction on the structure prediction.
                 refine_guides = torch.cat(
                     (
                         outputs["structure_rgb_candidate"].float() / 127.5 - 1.0,
@@ -838,6 +710,7 @@ class DeterministicRenderer32(nn.Module):
                     torch.cat((structure_features, refine_guides), dim=1)
                 )
                 refine_features = self.robust_refine_spatial(refine_features)
+                # Bound each channel's correction before adding it to the prediction.
                 refine_delta = (
                     self.robust_refine_delta(refine_features).tanh()
                     * self.refine_max_delta
@@ -845,6 +718,7 @@ class DeterministicRenderer32(nn.Module):
                 refine_float = (
                     outputs["structure_rgb_candidate"].float() + refine_delta
                 ).clamp(0, 255)
+                # Keep the fractional result until the candidate needs a discrete colour.
                 outputs["refine_rgb_float"] = refine_float
                 outputs["refine_rgb_candidate"] = refine_float.round().long()
                 outputs["refine_delta"] = refine_delta
@@ -864,6 +738,7 @@ class DeterministicRenderer32(nn.Module):
                     or "refine_rgb_edit" not in outputs
                 ):
                     raise ValueError("semantic region refinement modules are unavailable")
+                # The region pass needs to know which earlier corrections were accepted.
                 refine_probability = (
                     outputs["refine_rgb_edit"].float().softmax(dim=1)[:, 1]
                 )
@@ -874,11 +749,13 @@ class DeterministicRenderer32(nn.Module):
                     outputs["structure_rgb_candidate"].float()
                     + outputs["refine_delta"].float() * self.refine_scale
                 ).clamp(0, 255)
+                # Rejected pixels start from the structure colour.
                 semantic_base_rgb = torch.where(
                     refine_edit[:, None],
                     refined_rgb,
                     outputs["structure_rgb_candidate"].float(),
                 )
+                # Give the region pass a consistent starting colour at each pixel.
                 semantic_guides = torch.cat(
                     (
                         semantic_base_rgb / 127.5 - 1.0,
@@ -890,6 +767,7 @@ class DeterministicRenderer32(nn.Module):
                     torch.cat((structure_features, semantic_guides), dim=1)
                 )
                 semantic_contexts = []
+                # Pool at 16, 8 and 4 px so the head can see progressively larger regions.
                 for size, context_module in zip(
                     (16, 8, 4), self.semantic_context, strict=True
                 ):
@@ -904,6 +782,7 @@ class DeterministicRenderer32(nn.Module):
                             align_corners=False,
                         )
                     )
+                # Bring the context maps back together on the native grid.
                 semantic_features = F.silu(
                     self.semantic_fusion(
                         torch.cat((semantic_local, *semantic_contexts), dim=1)
@@ -912,6 +791,7 @@ class DeterministicRenderer32(nn.Module):
                 semantic_features = self.semantic_refine_spatial(
                     semantic_features
                 )
+                # Limit the region correction separately from the first colour pass.
                 semantic_delta = (
                     self.semantic_refine_delta(semantic_features).tanh()
                     * self.semantic_refine_max_delta
@@ -927,6 +807,7 @@ class DeterministicRenderer32(nn.Module):
                 outputs["semantic_rgb_float"] = semantic_float
                 outputs["semantic_rgb_candidate"] = semantic_float.round().long()
                 outputs["semantic_route"] = structure_route
+                # The specialist shares the guides but learns its own regional context.
                 if self.noncircular_expert:
                     if (
                         self.noncircular_semantic_refine_input is None
@@ -957,6 +838,7 @@ class DeterministicRenderer32(nn.Module):
                                 align_corners=False,
                             )
                         )
+                    # Combine the specialist's local and pooled views before predicting RGB.
                     expert_features = F.silu(
                         self.noncircular_semantic_fusion(
                             torch.cat(
@@ -978,6 +860,7 @@ class DeterministicRenderer32(nn.Module):
                     expert_float = (
                         semantic_base_rgb + expert_delta
                     ).clamp(0, 255)
+                    # Save the specialist's proposal for the silhouette decision in decode.
                     outputs["noncircular_semantic_refine_delta"] = expert_delta
                     outputs["noncircular_semantic_refine_rgb_edit"] = (
                         self.noncircular_semantic_refine_rgb_edit(
@@ -988,117 +871,6 @@ class DeterministicRenderer32(nn.Module):
                     outputs["noncircular_semantic_rgb_candidate"] = (
                         expert_float.round().long()
                     )
-            if self.global_palette_refine:
-                if (
-                    self.global_palette_query is None
-                    or self.global_palette_key is None
-                    or self.global_palette_value is None
-                    or self.global_refine_input is None
-                    or self.global_refine_spatial is None
-                    or self.global_refine_delta is None
-                    or self.global_refine_rgb_edit is None
-                    or "refine_delta" not in outputs
-                    or "refine_rgb_edit" not in outputs
-                ):
-                    raise ValueError("global palette refinement modules are unavailable")
-                refine_probability = (
-                    outputs["refine_rgb_edit"].float().softmax(dim=1)[:, 1]
-                )
-                refine_edit = (
-                    refine_probability >= self.refine_edit_threshold
-                ) & structure_route[:, None, None]
-                refined_rgb = (
-                    outputs["structure_rgb_candidate"].float()
-                    + outputs["refine_delta"].float() * self.refine_scale
-                ).clamp(0, 255)
-                global_base_rgb = torch.where(
-                    refine_edit[:, None],
-                    refined_rgb,
-                    outputs["structure_rgb_candidate"].float(),
-                )
-                query = self.global_palette_query(structure_features)
-                key = self.global_palette_key(structure_features)
-                value = self.global_palette_value(structure_features)
-                batch, _palette_channels, height, width = query.shape
-                query_tokens = F.normalize(
-                    query.flatten(2).transpose(1, 2).float(), dim=-1
-                )
-                key_tokens = F.normalize(
-                    key.flatten(2).transpose(1, 2).float(), dim=-1
-                )
-                palette_logits = torch.bmm(query_tokens, key_tokens.transpose(1, 2))
-                palette_logits = palette_logits / self.global_palette_temperature
-                palette_attention = palette_logits.softmax(dim=-1)
-                area_tokens = (
-                    area_rgb.float().div(127.5).sub(1.0).flatten(2).transpose(1, 2)
-                )
-                value_tokens = value.flatten(2).transpose(1, 2)
-                palette_rgb = torch.bmm(palette_attention, area_tokens)
-                global_context = torch.bmm(palette_attention, value_tokens)
-                palette_rgb = palette_rgb.transpose(1, 2).reshape(
-                    batch, 3, height, width
-                )
-                global_context = global_context.transpose(1, 2).reshape(
-                    batch, -1, height, width
-                )
-                global_guides = torch.cat(
-                    (
-                        global_base_rgb.float() / 127.5 - 1.0,
-                        area_rgb.float() / 127.5 - 1.0,
-                        palette_rgb,
-                    ),
-                    dim=1,
-                )
-                global_features = self.global_refine_input(
-                    torch.cat(
-                        (structure_features, global_context, global_guides),
-                        dim=1,
-                    )
-                )
-                global_features = self.global_refine_spatial(global_features)
-                global_delta = (
-                    self.global_refine_delta(global_features).tanh()
-                    * self.global_refine_max_delta
-                )
-                global_float = (global_base_rgb + global_delta).clamp(0, 255)
-                outputs["global_base_rgb"] = global_base_rgb
-                outputs["global_palette_logits"] = palette_logits
-                outputs["global_palette_rgb_float"] = (
-                    (palette_rgb + 1.0) * 127.5
-                ).clamp(0, 255)
-                outputs["global_refine_delta"] = global_delta
-                outputs["global_refine_rgb_edit"] = self.global_refine_rgb_edit(
-                    global_features
-                )
-                outputs["global_rgb_float"] = global_float
-                outputs["global_rgb_candidate"] = global_float.round().long()
-                outputs["global_route"] = structure_route
-            if self.bounded_feature_warp:
-                if (
-                    self.robust_warp_spatial is None
-                    or self.robust_warp_flow is None
-                    or self.robust_warp_rgb_edit is None
-                ):
-                    raise ValueError("bounded warp modules are unavailable")
-                warp_features = self.robust_warp_spatial(structure_features)
-                flow = (
-                    self.robust_warp_flow(warp_features).tanh()
-                    * self.warp_max_pixels
-                )
-                sampling_grid = self._flow_sampling_grid(flow)
-                warped_rgb = F.grid_sample(
-                    outputs["structure_rgb_candidate"].float(),
-                    sampling_grid,
-                    mode="nearest",
-                    padding_mode="border",
-                    align_corners=True,
-                ).round().long()
-                outputs["warp_rgb_candidate"] = warped_rgb
-                outputs["warp_flow"] = flow
-                outputs["warp_rgb_edit"] = self.robust_warp_rgb_edit(
-                    warp_features
-                )
-                outputs["warp_route"] = structure_route
         if self.local_palette_selection:
             if (
                 gate_hidden is None
@@ -1106,7 +878,9 @@ class DeterministicRenderer32(nn.Module):
                 or self.local_palette_projection is None
             ):
                 raise ValueError("local palette selection requires sparse RGBA guides")
+            # Each cell gets nearby source colours and their visibility flags.
             local_rgb, local_alpha = self._local_palette(reference)
+            # Score the local colour choices using the surrounding features.
             local_features = torch.cat(
                 (
                     local_rgb.float().permute(0, 2, 1, 3, 4).reshape(
@@ -1121,6 +895,7 @@ class DeterministicRenderer32(nn.Module):
             selection_hidden = gate_hidden + self.local_palette_projection(
                 local_features
             )
+            # Keep the raw channel winners available as a separate colour option.
             candidate_rgb = torch.stack(
                 [
                     outputs["red"].argmax(dim=1),
@@ -1129,11 +904,13 @@ class DeterministicRenderer32(nn.Module):
                 ],
                 dim=1,
             )
+            # Decode once without palette selection to get the fallback colour.
             base_rgb = self.pixel_head.decode(
                 outputs,
                 rgb_edit_threshold=self.rgb_edit_threshold,
                 alpha_edit_threshold=self.alpha_edit_threshold,
             )[:, :3]
+            # Separate the decision to edit from the choice of replacement.
             if self.hierarchical_palette_selection:
                 assert self.rgb_source_edit_logits is not None
                 assert self.rgb_source_choice_logits is not None
@@ -1146,6 +923,7 @@ class DeterministicRenderer32(nn.Module):
             else:
                 assert self.rgb_source_logits is not None
                 outputs["rgb_source"] = self.rgb_source_logits(selection_hidden)
+            # Keep candidate order aligned with the source selector below.
             outputs["rgb_candidates"] = torch.cat(
                 (
                     base_rgb[:, None],
@@ -1154,6 +932,7 @@ class DeterministicRenderer32(nn.Module):
                 ),
                 dim=1,
             )
+            # Reuse the same candidate order with a second set of scores.
             if self.robust_palette_selection:
                 assert self.robust_local_palette_projection is not None
                 assert self.robust_rgb_source_edit_logits is not None
@@ -1173,26 +952,31 @@ class DeterministicRenderer32(nn.Module):
     def _noncircular_route(self, reference: torch.Tensor) -> torch.Tensor:
         if reference.shape[1] < 4:
             raise ValueError("noncircular routing requires reference alpha")
+        # Compare silhouettes on the output grid so each cell counts equally.
         alpha = F.interpolate(
             reference[:, 3:4].float(),
             size=(32, 32),
             mode="nearest-exact",
         )[:, 0] >= 0.5
         template = self.noncircular_circle_template.to(alpha.device)
+        # The mismatch is the fraction of cells that disagree with the circle.
         mismatch = (alpha != template[None]).float().mean(dim=(1, 2))
         route = mismatch > self.noncircular_route_threshold
         if self.noncircular_bbox_threshold <= 0.0:
             return route
+        # Find the occupied rows and columns for each sprite in the batch.
         rows = alpha.any(dim=2)
         columns = alpha.any(dim=1)
         y = torch.arange(32, device=alpha.device)
         x = torch.arange(32, device=alpha.device)
+        # Use sentinel bounds so empty rows and columns cannot win the reductions.
         min_y = torch.where(rows, y[None], 32).amin(dim=1)
         max_y = torch.where(rows, y[None], -1).amax(dim=1)
         min_x = torch.where(columns, x[None], 32).amin(dim=1)
         max_x = torch.where(columns, x[None], -1).amax(dim=1)
         height = (max_y - min_y + 1).clamp(min=0).float() / 32.0
         width = (max_x - min_x + 1).clamp(min=0).float() / 32.0
+        # A narrow bounding box can trigger the specialist on its own.
         compact = (height < self.noncircular_bbox_threshold) | (
             width < self.noncircular_bbox_threshold
         )
@@ -1203,11 +987,13 @@ class DeterministicRenderer32(nn.Module):
         source = F.interpolate(
             reference.float(), size=(128, 128), mode="nearest-exact"
         )
+        # Reconstruct the source from the coarse grid to measure how much detail was lost.
         reconstructed = F.interpolate(
             source,
             size=reference.shape[-2:],
             mode="nearest-exact",
         )
+        # A near-perfect round trip suggests the source already follows the grid.
         mismatch = (reference.float() - reconstructed).abs().amax(dim=(1, 2, 3))
         return mismatch > self.robust_grid_tolerance
 
@@ -1221,9 +1007,11 @@ class DeterministicRenderer32(nn.Module):
             size=reference.shape[-2:],
             mode="nearest-exact",
         )
+        # Measure the reconstruction error separately for each image.
         grid_mae = (
             reference[:, :3].float() - reconstructed[:, :3]
         ).abs().mean(dim=(1, 2, 3))
+        # Subtract a local average to isolate fine detail.
         smooth = F.avg_pool2d(
             reference[:, :3].float(),
             kernel_size=3,
@@ -1238,32 +1026,10 @@ class DeterministicRenderer32(nn.Module):
             & (high_frequency >= self.structure_high_frequency_threshold)
         )
 
-    @staticmethod
-    def _flow_sampling_grid(flow: torch.Tensor) -> torch.Tensor:
-        """Convert an output-pixel displacement field to a sampling grid."""
-        batch, _, height, width = flow.shape
-        y = torch.linspace(
-            -1.0, 1.0, height, device=flow.device, dtype=flow.dtype
-        )
-        x = torch.linspace(
-            -1.0, 1.0, width, device=flow.device, dtype=flow.dtype
-        )
-        grid_y, grid_x = torch.meshgrid(y, x, indexing="ij")
-        base = torch.stack((grid_x, grid_y), dim=-1)[None].expand(
-            batch, -1, -1, -1
-        )
-        normalized = torch.stack(
-            (
-                flow[:, 0] * (2.0 / max(1, width - 1)),
-                flow[:, 1] * (2.0 / max(1, height - 1)),
-            ),
-            dim=-1,
-        )
-        return base + normalized
-
     def _blend_structure_rgb(
         self, prediction: torch.Tensor, guide: torch.Tensor
     ) -> torch.Tensor:
+        # At full strength the guide contributes nothing to the blend.
         if self.robust_structure_blend >= 1.0:
             return prediction.long()
         return (
@@ -1298,6 +1064,7 @@ class DeterministicRenderer32(nn.Module):
                 mode="bilinear",
                 align_corners=False,
             )
+        # Return byte-scale values so the guide can index colour bins.
         return ((resized + 1.0) * 127.5).round().clamp(0, 255).long()
 
     def _alpha_guides(
@@ -1309,6 +1076,7 @@ class DeterministicRenderer32(nn.Module):
             raise ValueError("reference_alpha requires a four-channel reference tensor")
         alpha = reference[:, 3:4].float()
         nearest = F.interpolate(alpha, size=(32, 32), mode="nearest-exact")
+        # Coverage keeps partial cells that a single nearest sample can miss.
         coverage = F.interpolate(alpha, size=(32, 32), mode="area")
         return (nearest[:, 0] >= 0.5).long(), coverage[:, 0]
 
@@ -1323,6 +1091,7 @@ class DeterministicRenderer32(nn.Module):
             reference[:, 3:4].float(), size=(128, 128), mode="nearest-exact"
         )
         batch = reference.shape[0]
+        # Each 32 px cell gets a 4 by 4 block of samples from the 128 px grid.
         rgb = (
             source_rgb.reshape(batch, 3, 32, 4, 32, 4)
             .permute(0, 3, 5, 1, 2, 4)
@@ -1333,11 +1102,13 @@ class DeterministicRenderer32(nn.Module):
             .permute(0, 3, 5, 1, 2, 4)
             .reshape(batch, 16, 32, 32)
         )
+        # Convert the normalized reference back to discrete colour values.
         rgb = ((rgb + 1.0) * 127.5).round().clamp(0, 255).long()
         return rgb, (alpha >= 0.5).long()
 
     def decode(self, logits: dict[str, torch.Tensor]) -> torch.Tensor:
         if "noncircular_route" in logits:
+            # Work on a shallow copy so callers can still inspect both sets of scores.
             logits = dict(logits)
             route = logits["noncircular_route"].bool()
             replacements = {
@@ -1353,9 +1124,11 @@ class DeterministicRenderer32(nn.Module):
                     "noncircular_semantic_rgb_candidate"
                 ),
             }
+            # Some checkpoints only supply a subset of the specialist outputs.
             for base_name, expert_name in replacements.items():
                 if base_name not in logits or expert_name not in logits:
                     continue
+                # Broadcast one decision per image across the remaining dimensions.
                 mask = route.reshape(
                     route.shape[0],
                     *([1] * (logits[base_name].ndim - 1)),
@@ -1363,6 +1136,7 @@ class DeterministicRenderer32(nn.Module):
                 logits[base_name] = torch.where(
                     mask, logits[expert_name], logits[base_name]
                 )
+        # Decode the base after the expert has supplied its alpha scores.
         base = self.pixel_head.decode(
             logits,
             rgb_edit_threshold=self.rgb_edit_threshold,
@@ -1376,9 +1150,11 @@ class DeterministicRenderer32(nn.Module):
             source_edit_probability = (
                 logits["robust_rgb_source_edit"].float().softmax(dim=1)[:, 1]
             )
+            # Require enough confidence before replacing the base colour.
             source_edit = (
                 source_edit_probability >= self.robust_rgb_source_edit_threshold
             )
+            # The classifier ranks alternatives. Offset by one to skip the base slot.
             source_index = logits["robust_rgb_source_choice"].argmax(dim=1) + 1
             source_index = torch.where(
                 source_edit, source_index, torch.zeros_like(source_index)
@@ -1386,9 +1162,11 @@ class DeterministicRenderer32(nn.Module):
             gather_index = source_index[:, None, None].expand(
                 -1, 1, 3, -1, -1
             )
+            # Gather all three channels from the same candidate at each pixel.
             robust_rgb = logits["rgb_candidates"].long().gather(
                 1, gather_index
             ).squeeze(1)
+            # Apply the alternative selector only to images that failed the grid check.
             route = logits["robust_route"].bool()
             rgb = torch.where(
                 route[:, None, None, None], robust_rgb, base[:, :3]
@@ -1397,6 +1175,7 @@ class DeterministicRenderer32(nn.Module):
         if "structure_red" not in logits:
             return self._apply_routed_alpha_coverage(robust, logits)
         assert self.robust_structure_head is not None
+        # Decode the structure channels together with their own silhouette.
         structure = self.robust_structure_head.decode(
             {
                 name: logits[f"structure_{name}"]
@@ -1408,22 +1187,11 @@ class DeterministicRenderer32(nn.Module):
                 structure[:, :3], logits["structure_guide_rgb"]
             )
             structure = torch.cat((blended_rgb, structure[:, 3:4]), dim=1)
-        if "warp_rgb_candidate" in logits:
-            warp_rgb = logits["warp_rgb_candidate"].long()
-            warp_edit_probability = (
-                logits["warp_rgb_edit"].float().softmax(dim=1)[:, 1]
-            )
-            warp_edit = (
-                warp_edit_probability >= self.warp_edit_threshold
-            ) & logits["warp_route"].bool()[:, None, None]
-            structure_rgb = torch.where(
-                warp_edit[:, None], warp_rgb, structure[:, :3]
-            )
-            structure = torch.cat((structure_rgb, structure[:, 3:4]), dim=1)
         if "refine_rgb_candidate" in logits:
             refine_probability = (
                 logits["refine_rgb_edit"].float().softmax(dim=1)[:, 1]
             )
+            # A local edit also needs the image to take the structure route.
             refine_edit = (
                 refine_probability >= self.refine_edit_threshold
             ) & logits["refine_route"].bool()[:, None, None]
@@ -1437,26 +1205,8 @@ class DeterministicRenderer32(nn.Module):
                 structure[:, :3],
             )
             structure = torch.cat((structure_rgb, structure[:, 3:4]), dim=1)
-        if "global_rgb_candidate" in logits:
-            global_rgb = (
-                logits["global_base_rgb"].float()
-                + logits["global_refine_delta"].float()
-                * self.global_refine_scale
-            ).clamp(0, 255).round().long()
-            global_route = logits["global_route"].bool()
-            global_edit_probability = (
-                logits["global_refine_rgb_edit"].float().softmax(dim=1)[:, 1]
-            )
-            global_edit = (
-                global_edit_probability >= self.global_refine_edit_threshold
-            ) & global_route[:, None, None]
-            structure_rgb = torch.where(
-                global_edit[:, None],
-                global_rgb,
-                structure[:, :3],
-            )
-            structure = torch.cat((structure_rgb, structure[:, 3:4]), dim=1)
         if "semantic_rgb_candidate" in logits:
+            # Apply the region delta to the colour that entered the region head.
             semantic_rgb = (
                 logits["semantic_base_rgb"].float()
                 + logits["semantic_refine_delta"].float()
@@ -1469,12 +1219,14 @@ class DeterministicRenderer32(nn.Module):
             semantic_edit = (
                 semantic_edit_probability >= self.semantic_refine_edit_threshold
             ) & semantic_route[:, None, None]
+            # Keep the previous refinement wherever the region edit was rejected.
             structure_rgb = torch.where(
                 semantic_edit[:, None],
                 semantic_rgb,
                 structure[:, :3],
             )
             structure = torch.cat((structure_rgb, structure[:, 3:4]), dim=1)
+        # Choose the finished sprite once both rendering paths are ready.
         structure_route = logits["structure_route"].bool()
         output = torch.where(
             structure_route[:, None, None, None],
@@ -1501,17 +1253,20 @@ class DeterministicRenderer32(nn.Module):
             return output
         route = logits["noncircular_route"].bool()
         coverage = logits["alpha_coverage"].float()
+        # Leave a band around the coverage cutoff for uncertain edges.
         coverage_alpha = (coverage >= self.alpha_coverage_threshold).long()
         confident = (
             (coverage - self.alpha_coverage_threshold).abs()
             >= self.alpha_coverage_residual_margin
         )
+        # Only replace the silhouette where the coverage estimate is decisive.
         replace = route[:, None, None] & confident
         alpha = torch.where(replace, coverage_alpha, output[:, 3])
         return torch.cat((output[:, :3], alpha[:, None]), dim=1)
 
     @torch.inference_mode()
     def predict(self, reference: torch.Tensor) -> torch.Tensor:
+        # Restore the caller's mode after this single prediction.
         was_training = self.training
         self.eval()
         predictions = self.decode(self(reference))

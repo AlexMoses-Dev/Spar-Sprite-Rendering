@@ -1,5 +1,7 @@
 """v1.10.1 inference-only consolidation of the guarded 32/64 stack."""
 
+# The frozen 32 and 64 px stages are bundled for inference.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -54,19 +56,9 @@ class ConsolidatedRenderer64(nn.Module):
             ),
         )
 
-    def train(self, mode: bool = True) -> ConsolidatedRenderer64:
-        # This checkpoint is a frozen inference graph, not a training stage.
-        super().train(False)
-        return self
-
-    def load_base_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.eval()
-
     @staticmethod
     def _pixel_selection(selected_patch: torch.Tensor) -> torch.Tensor:
+        # Align patch decisions with the output pixels they cover.
         return F.interpolate(
             selected_patch[:, None].float(),
             size=(32, 32),
@@ -77,6 +69,7 @@ class ConsolidatedRenderer64(nn.Module):
     def _decode_rgb(
         rgb: torch.Tensor, alpha_coverage: torch.Tensor
     ) -> torch.Tensor:
+        # Convert fractional coverage to a hard mask at export.
         alpha = (alpha_coverage >= 0.5).long()
         rgb = rgb.round().clamp(0, 255).long() * alpha[:, None]
         return torch.cat((rgb, alpha[:, None]), dim=1)
@@ -88,17 +81,21 @@ class ConsolidatedRenderer64(nn.Module):
         candidates = base["candidates32_rgb"].float().clone()
         # The v1.9 palette guard selected no edits. Candidate 3 therefore
         # aliases the safe candidate while retaining the trained route logits.
+        # Keep the slot numbering intact by filling the fourth slot with the base.
         candidates[:, 3] = candidates[:, 0]
+        # Score the available sources together for each patch.
         probability_patch = (
             base["native_route_logits_patch"].float().softmax(dim=1)
         )
         confidence, selected_patch = probability_patch.max(dim=1)
+        # A low-confidence winner falls back to slot zero.
         selected_patch = torch.where(
             confidence >= self.route_confidence_threshold,
             selected_patch,
             torch.zeros_like(selected_patch),
         )
         selected = self._pixel_selection(selected_patch)
+        # Turn the patch choices into pixel indices for the gather below.
         gather = selected[:, None, None].expand(-1, 1, 3, -1, -1)
         selected_rgb = candidates.gather(1, gather).squeeze(1)
         return {
@@ -127,10 +124,13 @@ class ConsolidatedRenderer64(nn.Module):
         self, reference: torch.Tensor
     ) -> dict[str, torch.Tensor]:
         outputs32 = self.forward32(reference)
+        # Feed the decoded sprite into the next stage.
         condition32 = self.decode32(outputs32)
+        # Pass the chosen colours into the larger renderer.
         outputs64 = self._renderer64()(
             reference, condition32=condition32
         )
+        # Keep both sets of results without overwriting the smaller stage's keys.
         return {
             **outputs64,
             **{
@@ -146,17 +146,3 @@ class ConsolidatedRenderer64(nn.Module):
         return self._decode_rgb(
             outputs["selected_rgb"], outputs["alpha_coverage"]
         )
-
-    @torch.inference_mode()
-    def predict(
-        self,
-        reference: torch.Tensor,
-        resolution: int = 64,
-    ) -> torch.Tensor:
-        if resolution == 32:
-            return self.decode32(self.forward32(reference))
-        if resolution != 64:
-            raise ValueError(
-                "v1.10.1 supports only 32px and 64px output"
-            )
-        return self.decode64(self(reference))

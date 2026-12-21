@@ -1,5 +1,7 @@
 """v2.4 semantic gain regression for 128px palette admission."""
 
+# The head estimates whether the palette edit is likely to improve the base.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -10,7 +12,7 @@ from torch.nn import functional as F
 
 from .cluster_refinement128 import ClusterRefinementRenderer128
 from .detail_encoder import ResidualBlock
-from .native_detail128 import NativeDetailHead128
+from .spatial import colour_edges
 
 
 class SemanticPaletteGainHead128(nn.Module):
@@ -35,6 +37,7 @@ class SemanticPaletteGainHead128(nn.Module):
             raise ValueError("patch_size must divide 128")
         self.patch_size = int(patch_size)
         self.maximum_predicted_gain = float(maximum_predicted_gain)
+        # Project each source of evidence before fusing their feature maps.
         self.reference_projection = nn.Sequential(
             nn.Conv2d(
                 reference_channels, semantic_projection_channels, 1
@@ -54,6 +57,7 @@ class SemanticPaletteGainHead128(nn.Module):
             nn.GroupNorm(1, semantic_projection_channels),
             nn.SiLU(),
         )
+        # Pool a global summary so a local patch can use whole-image context.
         semantic_channels = semantic_projection_channels * 3
         self.global_projection = nn.Sequential(
             nn.Conv2d(semantic_channels, global_context_channels, 1),
@@ -75,6 +79,7 @@ class SemanticPaletteGainHead128(nn.Module):
                 for _ in range(decoder_blocks)
             ]
         )
+        # Predict the benefit of accepting the palette change.
         self.gain_output = nn.Conv2d(feature_channels, 1, 1)
         nn.init.zeros_(self.gain_output.weight)
         nn.init.zeros_(self.gain_output.bias)
@@ -90,21 +95,25 @@ class SemanticPaletteGainHead128(nn.Module):
         alpha: torch.Tensor,
         palette_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        render = NativeDetailHead128._edge
+        # Put the 64 px guide on the same grid as the current prediction.
         up64 = F.interpolate(
             selected64[:, :3].float(), size=(128, 128), mode="nearest"
         )
+        # Measure the proposed change relative to the existing colour.
         delta = candidate_rgb.float() - base_rgb.float()
-        base_edge = render(base_rgb)[:, None]
-        candidate_edge = render(candidate_rgb)[:, None]
+        base_edge = colour_edges(base_rgb)[:, None]
+        candidate_edge = colour_edges(candidate_rgb)[:, None]
+        # Compare local contrast as well as the colour change itself.
         base_value = base_rgb.float() / 255.0
         candidate_value = candidate_rgb.float() / 255.0
+        # Local variation highlights detail a palette change could remove.
         base_variation = (
             base_value - F.avg_pool2d(base_value, 3, 1, 1)
         ).abs().mean(dim=1, keepdim=True)
         candidate_variation = (
             candidate_value - F.avg_pool2d(candidate_value, 3, 1, 1)
         ).abs().mean(dim=1, keepdim=True)
+        # Combine the features from the earlier rendering stages.
         semantics = torch.cat(
             (
                 self.reference_projection(reference128),
@@ -113,6 +122,7 @@ class SemanticPaletteGainHead128(nn.Module):
             ),
             dim=1,
         )
+        # Give each patch some context from the rest of the sprite.
         global_context = F.adaptive_avg_pool2d(
             self.global_projection(semantics), 1
         ).expand(-1, -1, 128, 128)
@@ -135,10 +145,12 @@ class SemanticPaletteGainHead128(nn.Module):
             dim=1,
         )
         hidden = self.decoder(self.input_projection(features))
+        # Bound the estimated improvement before pooling across a patch.
         gain = (
             self.gain_output(hidden).tanh()
             * self.maximum_predicted_gain
         )
+        # Score the same area that will be replaced.
         gain_patch = F.avg_pool2d(
             gain, self.patch_size, self.patch_size
         )[:, 0]
@@ -211,18 +223,6 @@ class SemanticPaletteGainRenderer128(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> SemanticPaletteGainRenderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.base_renderer.eval()
-        return self
-
-    def load_base_state(self, state: Mapping[str, torch.Tensor]) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.freeze_base()
-
     def forward(
         self,
         reference: torch.Tensor,
@@ -241,6 +241,7 @@ class SemanticPaletteGainRenderer128(nn.Module):
             base["alpha_coverage128"],
             base["local_palette_accepted128_v22"],
         )
+        # The caller can override the checkpoint's acceptance threshold.
         threshold = (
             self.admission_threshold
             if admission_threshold is None
@@ -249,17 +250,20 @@ class SemanticPaletteGainRenderer128(nn.Module):
         accepted_patch = (
             proposal["predicted_palette_gain_patch_v24"] >= threshold
         )
+        # Map the accepted regions back to individual pixels.
         accepted = F.interpolate(
             accepted_patch[:, None].float(),
             size=(128, 128),
             mode="nearest",
         )[:, 0].bool()
+        # Both earlier stages must also have approved the edit.
         accepted = (
             accepted
             & base["local_palette_accepted128_v22"]
             & base["accepted_route128_v21"]
             & (base["alpha_coverage128"] >= 0.5)
         )
+        # Fall back to the existing render wherever a check failed.
         selected_rgb = torch.where(
             accepted[:, None],
             base["refined128_rgb_v22"],
@@ -278,19 +282,3 @@ class SemanticPaletteGainRenderer128(nn.Module):
             outputs["selected128_rgb_v24"],
             outputs["alpha_coverage128"],
         )
-
-    def decode_palette128(
-        self, outputs: Mapping[str, torch.Tensor]
-    ) -> torch.Tensor:
-        return self.base_renderer.decode128(outputs)
-
-    @torch.inference_mode()
-    def predict(
-        self, reference: torch.Tensor, resolution: int = 128
-    ) -> torch.Tensor:
-        if resolution in (32, 64):
-            return self.base_renderer.predict(reference, resolution=resolution)
-        if resolution != 128:
-            raise ValueError("v2.4 supports 32px, 64px, and 128px output")
-        return self.decode128(self(reference))
-

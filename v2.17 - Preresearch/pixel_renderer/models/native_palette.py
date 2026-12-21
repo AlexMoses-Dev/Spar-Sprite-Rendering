@@ -1,5 +1,7 @@
 """v1.8 native joint-palette 32px decoder with guarded 64px conditioning."""
 
+# The decoder represents RGB colours jointly as palette entries.
+
 from __future__ import annotations
 
 import math
@@ -10,6 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .dual_palette import DualPaletteRenderer64
+from .spatial import colour_edges
 
 
 class NativePaletteDecoder32(nn.Module):
@@ -31,6 +34,7 @@ class NativePaletteDecoder32(nn.Module):
             raise ValueError("patch_size must divide 32")
         self.palette_size = int(palette_size)
         self.patch_size = int(patch_size)
+        # Temperature controls how strongly colour distance affects assignments.
         self.colour_temperature = float(colour_temperature)
         self.attention_sigma = float(attention_sigma)
         self.kmeans_iterations = int(kmeans_iterations)
@@ -43,18 +47,21 @@ class NativePaletteDecoder32(nn.Module):
             nn.GroupNorm(1, feature_channels),
             nn.SiLU(),
         )
+        # Attention places palette entries. The offset head can then adjust them.
         self.palette_attention = nn.Conv2d(
             feature_channels, palette_size, 1
         )
         self.palette_offset = nn.Linear(
             feature_channels, palette_size * 3
         )
+        # A slot can be available without being useful for this sprite.
         self.slot_activation = nn.Linear(
             feature_channels, palette_size
         )
         self.assignment_output = nn.Conv2d(
             feature_channels, palette_size, 1
         )
+        # Give the router the proposed image alongside the existing options.
         router_input = feature_channels + 3 * 4 + 1
         self.router = nn.Sequential(
             nn.Conv2d(router_input, feature_channels, 3, padding=1),
@@ -85,6 +92,7 @@ class NativePaletteDecoder32(nn.Module):
     def _attention_prior(
         self, device: torch.device
     ) -> torch.Tensor:
+        # Lay the palette slots out on a roughly square grid.
         rows = max(1, round(math.sqrt(self.palette_size)))
         columns = math.ceil(self.palette_size / rows)
         centre_y = (
@@ -93,6 +101,7 @@ class NativePaletteDecoder32(nn.Module):
         centre_x = (
             torch.arange(columns, device=device, dtype=torch.float32) + 0.5
         ) / columns
+        # Keep slot centres in the same coordinate system as the image samples.
         centres = torch.cartesian_prod(centre_y, centre_x)[
             : self.palette_size
         ]
@@ -100,34 +109,12 @@ class NativePaletteDecoder32(nn.Module):
             torch.arange(32, device=device, dtype=torch.float32) + 0.5
         ) / 32
         grid_y, grid_x = torch.meshgrid(axis, axis, indexing="ij")
+        # Nearby pixels get a head start when a palette slot chooses its colours.
         distance = (
             (grid_y[None] - centres[:, 0, None, None]).square()
             + (grid_x[None] - centres[:, 1, None, None]).square()
         )
         return -distance / (2.0 * self.attention_sigma**2)
-
-    @staticmethod
-    def _edge(rgb: torch.Tensor) -> torch.Tensor:
-        normalized = rgb.float() / 255.0
-        horizontal = F.pad(
-            (
-                normalized[:, :, :, 1:]
-                - normalized[:, :, :, :-1]
-            )
-            .abs()
-            .mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (
-                normalized[:, :, 1:, :]
-                - normalized[:, :, :-1, :]
-            )
-            .abs()
-            .mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
 
     @torch.no_grad()
     def _refine_palette(
@@ -136,6 +123,7 @@ class NativePaletteDecoder32(nn.Module):
         palette: torch.Tensor,
         visible: torch.Tensor,
     ) -> torch.Tensor:
+        # Flatten the spatial axes so every pixel can be compared with every slot.
         pixels = guide.flatten(2).transpose(1, 2)
         valid = visible.flatten(1)
         for _ in range(self.kmeans_iterations):
@@ -143,15 +131,19 @@ class NativePaletteDecoder32(nn.Module):
             distance = distance.masked_fill(
                 ~valid[:, :, None], float("inf")
             )
+            # Assign each sample to its closest colour for this iteration.
             assignment = distance.argmin(dim=2)
             one_hot = F.one_hot(
                 assignment, num_classes=self.palette_size
             ).to(guide.dtype)
+            # Mask the assignments too, since argmin always returns a slot.
             one_hot = one_hot * valid[:, :, None]
             count = one_hot.sum(dim=1)
+            # Accumulate colour totals separately for each image and palette entry.
             updated = torch.einsum(
                 "bnk,bnc->bkc", one_hot, pixels
             ) / count[:, :, None].clamp_min(1.0)
+            # Keep the previous colour for any slot that received no samples.
             palette = torch.where(
                 (count > 0)[:, :, None], updated, palette
             )
@@ -164,8 +156,9 @@ class NativePaletteDecoder32(nn.Module):
         alpha_coverage: torch.Tensor,
         candidates: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        # Use normalized colours for the network and byte values for the palette.
         normalized_guide = guide_rgb.float() / 127.5 - 1.0
-        edge = self._edge(guide_rgb)
+        edge = colour_edges(guide_rgb)
         features = self.features(
             torch.cat(
                 (
@@ -177,20 +170,24 @@ class NativePaletteDecoder32(nn.Module):
                 dim=1,
             )
         )
+        # Keep transparent pixels out of the colour estimates.
         visible = alpha_coverage >= 0.5
         attention_logits = (
             self.palette_attention(features)
             + self._attention_prior(features.device)[None]
         ).masked_fill(~visible[:, None], -1.0e4)
+        # Each slot distributes its attention over the visible guide pixels.
         attention = attention_logits.flatten(2).softmax(dim=-1)
         palette = torch.einsum(
             "bkn,bcn->bkc",
             attention,
             normalized_guide.flatten(2),
         )
+        # Refine the initial colours against the actual image samples.
         palette = self._refine_palette(
             normalized_guide, palette, visible
         )
+        # Use the whole sprite to predict one adjustment per palette slot.
         pooled = features.mean(dim=(2, 3))
         offset = (
             self.palette_offset(pooled)
@@ -200,20 +197,24 @@ class NativePaletteDecoder32(nn.Module):
         )
         palette = (palette + offset).clamp(-1.0, 1.0)
         activation = self.slot_activation(pooled).sigmoid()
+        # Measure how well each palette entry matches the guide.
         colour_distance = (
             normalized_guide[:, None]
             - palette[:, :, :, None, None]
         ).square().mean(dim=2)
+        # Combine learned preferences with the distance to each palette colour.
         assignment_logits = (
             -colour_distance / max(self.colour_temperature**2, 1.0e-6)
             + self.assignment_output(features)
             + activation.clamp_min(1.0e-4).log()[:, :, None, None]
         )
         probability = assignment_logits.softmax(dim=1)
+        # The forward pass assigns exactly one palette entry to each pixel.
         index = probability.argmax(dim=1)
         hard = F.one_hot(
             index, num_classes=self.palette_size
         ).permute(0, 3, 1, 2).to(probability.dtype)
+        # Preserve the hard choice while passing gradients through the soft scores.
         straight_through = hard + probability - probability.detach()
         native_rgb = (
             torch.einsum(
@@ -221,6 +222,7 @@ class NativePaletteDecoder32(nn.Module):
             )
             + 1.0
         ) * 127.5
+        # Keep the caller's candidate tensor intact while inserting the new render.
         router_candidates = candidates.clone()
         router_candidates[:, 3] = native_rgb
         normalized_candidates = (
@@ -236,6 +238,7 @@ class NativePaletteDecoder32(nn.Module):
                 dim=1,
             )
         )
+        # Score a patch at a time so nearby pixels share a source.
         patch_features = F.avg_pool2d(
             router_features, self.patch_size, self.patch_size
         )
@@ -277,6 +280,7 @@ class NativePaletteRenderer64(nn.Module):
         self.base_renderer = DualPaletteRenderer64.from_config(
             base_renderer_config
         )
+        # Match the decoder width to the embedded 32 px renderer.
         renderer32 = self._renderer32()
         hidden_channels = int(renderer32.position.shape[1])
         self.native_decoder = NativePaletteDecoder32(
@@ -345,26 +349,11 @@ class NativePaletteRenderer64(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> NativePaletteRenderer64:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        if self.freeze_base_renderer:
-            self.base_renderer.eval()
-        return self
-
-    def load_base_state(
-        self, state: Mapping[str, torch.Tensor]
-    ) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        if self.freeze_base_renderer:
-            self.freeze_base()
-
     @staticmethod
     def _reference_candidate(
         reference: torch.Tensor, mode: str
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Sample colour and opacity on the same output grid.
         rgb = (
             F.interpolate(
                 reference[:, :3],
@@ -394,6 +383,7 @@ class NativePaletteRenderer64(nn.Module):
         self, reference: torch.Tensor
     ) -> torch.Tensor:
         renderer32 = self._renderer32()
+        # Reuse the base encoder's 32 px features for the palette decoder.
         encoded = renderer32.encode_reference(reference)["f32"]
         return renderer32.decoder(encoded + renderer32.position)
 
@@ -405,6 +395,7 @@ class NativePaletteRenderer64(nn.Module):
     ) -> dict[str, torch.Tensor]:
         with torch.no_grad():
             base = self.base_renderer.forward32(reference)
+            # Start with the existing gated prediction as the fallback.
             safe = self.base_renderer.decode32(base)
             area_rgb, area_alpha = self._reference_candidate(
                 reference, "area"
@@ -415,12 +406,14 @@ class NativePaletteRenderer64(nn.Module):
             hidden = self._native_features(reference)
         safe_rgb = safe[:, :3].float()
         safe_alpha = safe[:, 3].float()
+        # Keep the fallback silhouette while the router compares colours.
         alpha = safe_alpha
         # Start palette discovery from the strongest current pixel-art
         # interpretation. Area and nearest remain independent router
         # candidates, so the native branch does not need to relearn the
         # v1.7.1 colour/structure correction before it can improve it.
         guide_rgb = safe_rgb
+        # Reserve the native slot until the decoder has produced its proposal.
         placeholder_native = safe_rgb
         candidates = torch.stack(
             (safe_rgb, area_rgb, nearest_rgb, placeholder_native),
@@ -430,18 +423,22 @@ class NativePaletteRenderer64(nn.Module):
             hidden, guide_rgb, alpha, candidates
         )
         candidates = candidates.clone()
+        # Fill that slot before choosing a route.
         candidates[:, 3] = native["native_palette_rgb"]
+        # Turn route scores into probabilities before applying the cutoff.
         probability_patch = (
             native["native_route_logits_patch"].float().softmax(dim=1)
         )
         if force_candidate is None:
             confidence, selected_patch = probability_patch.max(dim=1)
+            # Low confidence sends the patch back to the base candidate.
             selected_patch = torch.where(
                 confidence >= self.route_confidence_threshold,
                 selected_patch,
                 torch.zeros_like(selected_patch),
             )
         else:
+            # A forced route bypasses the learned choice for every patch.
             selected_patch = torch.full(
                 probability_patch.shape[0:1]
                 + probability_patch.shape[2:],
@@ -449,11 +446,13 @@ class NativePaletteRenderer64(nn.Module):
                 device=probability_patch.device,
                 dtype=torch.long,
             )
+        # Map the winning patch indices back to the native pixel grid.
         selected_index = F.interpolate(
             selected_patch[:, None].float(),
             size=(32, 32),
             mode="nearest",
         )[:, 0].long()
+        # Select all three channels from the same candidate.
         gather = selected_index[:, None, None].expand(
             -1, 1, 3, -1, -1
         )
@@ -476,6 +475,7 @@ class NativePaletteRenderer64(nn.Module):
     def _decode_rgb(
         rgb: torch.Tensor, alpha_coverage: torch.Tensor
     ) -> torch.Tensor:
+        # Clear colours outside the final silhouette.
         alpha = (alpha_coverage >= 0.5).long()
         rgb = rgb.round().clamp(0, 255).long() * alpha[:, None]
         return torch.cat((rgb, alpha[:, None]), dim=1)
@@ -491,6 +491,7 @@ class NativePaletteRenderer64(nn.Module):
         self, reference: torch.Tensor
     ) -> dict[str, torch.Tensor]:
         outputs32 = self.forward32(reference)
+        # Condition the larger stage on the chosen palette result.
         condition32 = self.decode32(outputs32)
         context = (
             torch.no_grad()
@@ -514,15 +515,3 @@ class NativePaletteRenderer64(nn.Module):
         self, outputs: Mapping[str, torch.Tensor]
     ) -> torch.Tensor:
         return self.base_renderer.base_renderer.decode64(outputs)
-
-    @torch.inference_mode()
-    def predict(
-        self,
-        reference: torch.Tensor,
-        resolution: int = 64,
-    ) -> torch.Tensor:
-        if resolution == 32:
-            return self.decode32(self.forward32(reference))
-        if resolution != 64:
-            raise ValueError("v1.8 supports only 32px and 64px output")
-        return self.decode64(self(reference))

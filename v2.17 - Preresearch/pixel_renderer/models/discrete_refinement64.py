@@ -1,5 +1,7 @@
 """v2.13 discrete 2x2-cell refinement of promoted v2.12 64px output."""
 
+# Each accepted patch comes from one candidate and must pass a local palette check.
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -48,6 +50,7 @@ class DiscreteCellSelector64(nn.Module):
                 for _ in range(decoder_blocks)
             ]
         )
+        # Score source identity separately from the expected gain of an edit.
         self.source_output = nn.Conv2d(feature_channels, self.source_count, 1)
         self.utility_output = nn.Conv2d(feature_channels, self.source_count - 1, 1)
         self.classification_output = nn.Conv2d(
@@ -85,6 +88,7 @@ class DiscreteCellSelector64(nn.Module):
         selected32: torch.Tensor,
         candidates64: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        # Align the reference with the grid of 2 by 2 cells.
         reference = F.interpolate(
             self.reference_projection(reference_features),
             size=(32, 32),
@@ -93,9 +97,11 @@ class DiscreteCellSelector64(nn.Module):
         )
         values = candidates64.float()
         base = values[:, :1]
+        # Group each 2 by 2 patch into one feature vector for the selector.
         candidate_cells = F.pixel_unshuffle(
             values.flatten(1, 2) / 127.5 - 1.0, 2
         )
+        # Pack the colour differences in the same order as the candidate pixels.
         delta_cells = F.pixel_unshuffle(
             (values[:, 1:] - base).flatten(1, 2) / 32.0, 2
         )
@@ -148,6 +154,7 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
         )
         self.admission_threshold64 = float(admission_threshold64)
         thresholds = admission_thresholds64 or [admission_threshold64] * 4
+        # Each alternative has a cutoff learned for that source.
         if len(thresholds) != self.refinement_head64.source_count - 1:
             raise ValueError("admission_thresholds64 must contain four values")
         self.register_buffer(
@@ -215,22 +222,12 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
             ),
         )
 
-    def freeze_base(self) -> None:
-        super().freeze_base()
-
-    def train(self, mode: bool = True) -> DiscreteRefinement64Renderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.refinement_head64.train(mode)
-        return self
-
     @staticmethod
     def _local_medoid(source: torch.Tensor, guide: torch.Tensor) -> torch.Tensor:
         rgb = source[:, :3].float()
         height, width = rgb.shape[-2:]
         padded = F.pad(rgb, (1, 1, 1, 1), mode="replicate")
+        # Gather a neighbourhood around each 64 px pixel.
         options = torch.stack(
             [
                 padded[:, :, 1 + dy : 1 + dy + height, 1 + dx : 1 + dx + width]
@@ -239,6 +236,7 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
             ],
             dim=1,
         )
+        # Choose a colour already present in the neighbourhood.
         distance = (options - guide[:, None, :3].float()).abs().mean(dim=2)
         choice = distance.argmin(dim=1)
         selected = options.gather(
@@ -249,6 +247,7 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
 
     @staticmethod
     def _gather_cells(candidates: torch.Tensor, choice: torch.Tensor) -> torch.Tensor:
+        # Copy each source index to all four pixels in its cell.
         pixel_choice = F.interpolate(
             choice[:, None].float(), size=(64, 64), mode="nearest"
         ).long()
@@ -264,6 +263,7 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
         """Require every proposed visible colour to exist in the base palette."""
         base_rgb = base[:, :3].long()
         proposal_rgb = proposal[:, :3].long()
+        # Pack the RGB channels into one integer for exact colour comparisons.
         base_codes = (
             (base_rgb[:, 0] << 16) + (base_rgb[:, 1] << 8) + base_rgb[:, 2]
         ).flatten(1)
@@ -272,15 +272,19 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
             + (proposal_rgb[:, 1] << 8)
             + proposal_rgb[:, 2]
         )
+        # Sort once so every proposed colour can use a binary search.
         sorted_codes = base_codes.sort(dim=1).values
         flat_proposal = proposal_codes.flatten(1)
+        # Search for the insertion point, then check for an exact match.
         index = torch.searchsorted(sorted_codes, flat_proposal).clamp_max(
             sorted_codes.shape[1] - 1
         )
         safe_pixel = sorted_codes.gather(1, index).eq(flat_proposal).view_as(
             proposal_codes
         )
+        # Invisible pixels cannot add a visible colour to the palette.
         safe_pixel = safe_pixel | ~proposal[:, 3].bool()
+        # A cell passes only when all four pixels pass.
         safe_count = F.avg_pool2d(safe_pixel[:, None].float(), 2, 2)[:, 0]
         return safe_count == 1.0
 
@@ -293,12 +297,14 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
         area = cascade[:, 2]
         hierarchy = cascade[:, 3]
         medoid = self._local_medoid(base64, area)
+        # The selector expects these five sources in checkpoint order.
         candidates = torch.stack((base64, nearest, area, hierarchy, medoid), dim=1)
         predicted = self.refinement_head64(
             base["reference128"], base["selected32"], candidates
         )
         utility = predicted["predicted_utility64_v213"]
         uncertainty = predicted["predicted_log_variance64_v213"].mul(0.5).exp()
+        # Lower the score when the predicted benefit is uncertain.
         scores = (
             utility
             - self.uncertainty_penalty64 * uncertainty
@@ -314,10 +320,13 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
             ],
             dim=1,
         )
+        # Rule out patches that introduce colours outside the local palette.
         safe_scores = scores.masked_fill(~candidate_palette_safe, -1.0e9)
         selected_score, nonbase_choice = safe_scores.max(dim=1)
+        # Account for the base slot omitted from the alternative scores.
         choice = nonbase_choice + 1
         proposal = self._gather_cells(candidates, choice)
+        # Look up the threshold for the winning source in each cell.
         selected_threshold = self.admission_thresholds64.to(scores).gather(
             0, (choice - 1).clamp_min(0).flatten()
         ).view_as(choice)
@@ -327,9 +336,11 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
         accepted_cell = (
             palette_safe & (selected_score >= selected_threshold)
         )
+        # Expand the cell decision so the whole patch uses the same source.
         accepted = F.interpolate(
             accepted_cell[:, None].float(), size=(64, 64), mode="nearest"
         ).bool()
+        # Replace whole cells only after both checks pass.
         selected = torch.where(accepted, proposal, base64)
         return {
             **predicted,
@@ -360,6 +371,7 @@ class DiscreteRefinement64Renderer128(FlattenedTrustPaletteRenderer128):
         if cascade_resolution == 64:
             return outputs64
         with torch.no_grad():
+            # Rebuild the 128 px result using the newly selected 64 px image.
             selected128, cascade128 = self.base_renderer._recompute128(
                 reference, base, refinement["selected64"]
             )

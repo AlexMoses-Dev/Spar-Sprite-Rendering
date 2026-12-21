@@ -1,5 +1,7 @@
 """v2.6 hierarchy-conditioned discrete pixel-art refinement."""
 
+# The larger refinement head uses smaller sprites as context.
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -9,6 +11,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .detail_encoder import ResidualBlock
+from .spatial import colour_edges
 from .unified_router128 import UnifiedDomainRenderer128
 
 
@@ -29,6 +32,7 @@ class PixelArtRefinementHead128(nn.Module):
         if 128 % patch_size:
             raise ValueError("patch_size must divide 128")
         self.patch_size = int(patch_size)
+        # Align the source features with the grid used by the selector.
         self.reference_projection = nn.Sequential(
             nn.Conv2d(reference_channels, projection_channels, 1),
             nn.GroupNorm(1, projection_channels),
@@ -45,22 +49,10 @@ class PixelArtRefinementHead128(nn.Module):
         self.decoder = nn.Sequential(
             *[ResidualBlock(feature_channels, feature_channels) for _ in range(decoder_blocks)]
         )
+        # Predict the expected gain for each alternative.
         self.utility_output = nn.Conv2d(feature_channels, self.candidate_count, 1)
         nn.init.zeros_(self.utility_output.weight)
         nn.init.constant_(self.utility_output.bias, -1.0)
-
-    @staticmethod
-    def _edge(rgb: torch.Tensor) -> torch.Tensor:
-        value = rgb.float() / 255.0
-        horizontal = F.pad(
-            (value[:, :, :, 1:] - value[:, :, :, :-1]).abs().mean(dim=1),
-            (1, 0, 0, 0),
-        )
-        vertical = F.pad(
-            (value[:, :, 1:, :] - value[:, :, :-1, :]).abs().mean(dim=1),
-            (0, 0, 1, 0),
-        )
-        return torch.maximum(horizontal, vertical)
 
     def forward(
         self,
@@ -72,10 +64,13 @@ class PixelArtRefinementHead128(nn.Module):
         alpha: torch.Tensor,
         route128: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        # Put both smaller sprites on the candidate grid before comparing them.
         up64 = F.interpolate(selected64[:, :3].float(), size=(128, 128), mode="nearest")
         up32 = F.interpolate(selected32[:, :3].float(), size=(128, 128), mode="nearest")
         candidate_channels = candidates.flatten(1, 2)
+        # Expose the change each candidate would make to the current render.
         delta_channels = (candidates - base_rgb[:, None]).flatten(1, 2)
+        # Represent the previous source as categories so route numbers have no scale.
         route_one_hot = F.one_hot(route128.long(), 3).permute(0, 3, 1, 2)
         features = torch.cat(
             (
@@ -86,9 +81,9 @@ class PixelArtRefinementHead128(nn.Module):
                 up32 / 127.5 - 1.0,
                 delta_channels / 32.0,
                 alpha[:, None].float(),
-                self._edge(base_rgb)[:, None],
+                colour_edges(base_rgb)[:, None],
                 *[
-                    self._edge(candidates[:, index])[:, None]
+                    colour_edges(candidates[:, index])[:, None]
                     for index in range(self.candidate_count)
                 ],
                 route_one_hot.float(),
@@ -96,6 +91,7 @@ class PixelArtRefinementHead128(nn.Module):
             dim=1,
         )
         hidden = self.decoder(self.input_projection(features))
+        # Pool the scores over the region that will actually be replaced.
         utility = F.avg_pool2d(self.utility_output(hidden), self.patch_size, self.patch_size)
         return {
             "pixel_art_refinement_hidden128_v26": hidden,
@@ -157,20 +153,9 @@ class PixelArtRefinementRenderer128(nn.Module):
         for parameter in self.base_renderer.parameters():
             parameter.requires_grad_(False)
 
-    def train(self, mode: bool = True) -> PixelArtRefinementRenderer128:
-        super().train(mode)
-        # Evaluation already propagated to every frozen child.
-        if not mode:
-            return self
-        self.base_renderer.eval()
-        return self
-
-    def load_base_state(self, state: Mapping[str, torch.Tensor]) -> None:
-        self.base_renderer.load_state_dict(state, strict=True)
-        self.freeze_base()
-
     @staticmethod
     def _shift(rgb: torch.Tensor, dy: int, dx: int) -> torch.Tensor:
+        # Pad before shifting to avoid wrapping colours around the sprite.
         padded = F.pad(rgb.float(), (1, 1, 1, 1), mode="replicate")
         return padded[:, :, 1 + dy : 129 + dy, 1 + dx : 129 + dx]
 
@@ -184,6 +169,7 @@ class PixelArtRefinementRenderer128(nn.Module):
     def _hierarchy_candidate(
         self, base_rgb: torch.Tensor, selected64: torch.Tensor
     ) -> torch.Tensor:
+        # Collect local colours from the previous resolution.
         options = []
         rgb64 = selected64[:, :3].float()
         padded = F.pad(rgb64, (1, 1, 1, 1), mode="replicate")
@@ -192,6 +178,7 @@ class PixelArtRefinementRenderer128(nn.Module):
                 shifted = padded[:, :, 1 + dy : 65 + dy, 1 + dx : 65 + dx]
                 options.append(F.interpolate(shifted, size=(128, 128), mode="nearest"))
         palette = torch.stack(options, dim=1)
+        # Use the nearest available colour to approximate the base pixel.
         distance = (palette - base_rgb[:, None]).abs().mean(dim=2)
         choice = distance.argmin(dim=1)
         return self._gather_candidate(palette, choice)
@@ -201,7 +188,9 @@ class PixelArtRefinementRenderer128(nn.Module):
             [self._shift(base_rgb, dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)],
             dim=1,
         )
+        # Use the local mean as a target when picking an existing neighbour.
         local_mean = options.mean(dim=1)
+        # The neighbourhood average is a target for selecting an existing colour.
         distance = (options - local_mean[:, None]).abs().mean(dim=2)
         choice = distance.argmin(dim=1)
         return self._gather_candidate(options, choice)
@@ -209,10 +198,13 @@ class PixelArtRefinementRenderer128(nn.Module):
     @staticmethod
     def _cell_candidate(base_rgb: torch.Tensor) -> torch.Tensor:
         batch = base_rgb.shape[0]
+        # Lay out each cell as a small list of candidate pixels.
         cells = base_rgb.reshape(batch, 3, 64, 2, 64, 2)
         cells = cells.permute(0, 2, 4, 3, 5, 1).reshape(batch, 64, 64, 4, 3)
+        # Pick a representative pixel for each cell using its average colour.
         mean = cells.mean(dim=3, keepdim=True)
         choice = (cells - mean).abs().mean(dim=4).argmin(dim=3)
+        # Copy the chosen sample back across the cell.
         chosen = cells.gather(3, choice[:, :, :, None, None].expand(-1, -1, -1, 1, 3))[:, :, :, 0]
         return chosen.permute(0, 3, 1, 2).repeat_interleave(2, dim=2).repeat_interleave(2, dim=3)
 
@@ -234,6 +226,7 @@ class PixelArtRefinementRenderer128(nn.Module):
         refinement_grid_error_threshold: float | None = None,
     ) -> dict[str, torch.Tensor]:
         with torch.no_grad():
+            # Compare every proposed change with the same starting image.
             base_rgb = base["selected128_rgb_v25"].float()
             candidates = self._candidates(base_rgb, base["selected64"])
         refinement = self.refinement_head(
@@ -246,6 +239,7 @@ class PixelArtRefinementRenderer128(nn.Module):
             base["selected_route128_v25"],
         )
         gains = refinement["predicted_refinement_gain_patch_v26"]
+        # Rank the proposals independently within each patch.
         best_gain, choice_patch = gains.max(dim=1)
         threshold = (
             self.refinement_gain_threshold
@@ -253,13 +247,16 @@ class PixelArtRefinementRenderer128(nn.Module):
             else float(refinement_gain_threshold)
         )
         accepted_patch = best_gain >= threshold
+        # Check the overall grid before allowing local edits through.
         grid_threshold = (
             self.refinement_grid_error_threshold
             if refinement_grid_error_threshold is None
             else float(refinement_grid_error_threshold)
         )
         grid_accepted = base["grid_errors_v25"][:, 2] <= grid_threshold
+        # A patch also needs approval from the wider grid.
         accepted_patch = accepted_patch & grid_accepted[:, None, None]
+        # Expand the winning source indices without interpolating between them.
         choice = F.interpolate(choice_patch[:, None].float(), size=(128, 128), mode="nearest")[
             :, 0
         ].long()
@@ -268,6 +265,7 @@ class PixelArtRefinementRenderer128(nn.Module):
             :, 0
         ].bool()
         accepted = accepted & (base["alpha_coverage128"] >= 0.5)
+        # Keep the original pixels outside the accepted regions.
         selected = torch.where(accepted[:, None], candidate, base_rgb)
         return {
             **base,
@@ -300,17 +298,3 @@ class PixelArtRefinementRenderer128(nn.Module):
         return self.base_renderer._decode(
             outputs["selected128_rgb_v26"], outputs["alpha_coverage128"]
         )
-
-    @torch.inference_mode()
-    def predict(self, reference: torch.Tensor, resolution: int = 128) -> torch.Tensor:
-        outputs = self.base_renderer(reference)
-        if resolution == 32:
-            return outputs["selected32"]
-        if resolution == 64:
-            return outputs["selected64"]
-        if resolution != 128:
-            raise ValueError("v2.6 supports 32px, 64px, and 128px output")
-        grid_accepted = outputs["grid_errors_v25"][:, 2] <= self.refinement_grid_error_threshold
-        if not bool(grid_accepted.any()):
-            return self.base_renderer.decode128(outputs)
-        return self.decode128(self._refine(outputs))
