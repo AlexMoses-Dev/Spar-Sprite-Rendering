@@ -1,6 +1,6 @@
 # SPAR — neural sprite rendering
 
-> **Source code coming soon** — This repository currently contains documentation only. I’m preparing the training and evaluation scripts for release here, along with instructions for reproducing selected experiments.
+> **Source code for later versions coming soon** — This repository currently contains the pre-research version '2.17' which was a production focused version before I switched to using this as a research project. I’m preparing the training and evaluation scripts for release here, along with instructions for reproducing selected experiments.
 
 SPAR renders pixel-art sprites at several resolutions from a single source image. At 32 px, look for the candy stripes, shell highlights and lightning inside the potion bottle.
 
@@ -9,6 +9,12 @@ SPAR renders pixel-art sprites at several resolutions from a single source image
 *Selected for visual clarity from SPAR 6.0, Daux, seed 60001 at 8,000 updates. The model predicts each size directly. The sprites are enlarged for comparison. The candy and shell source files were previously upscaled. Artwork by Wenrexa.*
 
 The gallery shows what the multi-output model can produce. In later experiments I tested a different approach, using the smaller sprites to guide the larger render.
+
+## Run the production renderer
+
+[SPAR v2.17](SPAR-v2.17/) was the production renderer before the research series described below. It takes a single 1024 × 1024 reference and renders sprites at 32, 64 and 128 px. Its final colour check uses the 64 px prediction to correct subtle tints in the 32 px output.
+
+The v2.17 folder includes the inference code, trained checkpoint, a CPU quickstart and an example you can reproduce. The gallery below shows results from the later v6.0 research model.
 
 ## Does the smaller sprite help?
 
